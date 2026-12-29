@@ -70,6 +70,14 @@ impl Energy {
         Ok(())
     }
 
+    /// Read the full-speed overlay state (same read command shape as the
+    /// other settings IOCTLs). None when the driver rejects the read.
+    pub fn geek_overlay(&self) -> Option<bool> {
+        let s = self.call(IOCTL_FULLSPEED, 0xFF).ok()?;
+        // enable writes 0x001F100B, disable 0x000F100B; bit 0x10 distinguishes
+        Some(s & 0x0010_0000 != 0)
+    }
+
     pub fn usb_mode(&self) -> Result<&'static str, String> {
         let s = self.call(IOCTL_ENERGY_SETTINGS, 0x02)?.swap_bytes();
         Ok(if s & 0x8000_0000 == 0 { "off" } else if s & 0x0080_0000 != 0 { "always" } else { "sleep" })

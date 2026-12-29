@@ -12,16 +12,22 @@ pub static PAGE: AtomicUsize = AtomicUsize::new(0);
 pub mod pages {
     pub const OVERVIEW: usize = 0;
     pub const PERF: usize = 1;
-    pub const SAVER: usize = 2;
-    pub const NETREPAIR: usize = 3;
-    pub const NETDIAG: usize = 4;
-    pub const CHARGE: usize = 5;
-    pub const FLIP: usize = 6;
-    pub const DOLBY: usize = 7;
-    pub const VSR: usize = 8;
-    pub const DENOISE: usize = 9;
-    pub const CLEAN: usize = 10;
+    pub const NETWORK: usize = 2;
+    pub const POWER: usize = 3;
+    pub const AV: usize = 4;
+    pub const HARDWARE: usize = 5;
+    pub const CLEAN: usize = 6;
+    pub const SETTINGS: usize = 7;
+    pub const COUNT: usize = 8;
 }
+
+/// A mode-change request from any surface (tray / hotkey / palette / cards).
+/// The action queue drains it on the UI thread so admin checks, the busy
+/// slot and the event log all live in one place. Values: 1=saving 2=intelligent
+/// 3=performance; 0 = none.
+pub static MODE_REQ: AtomicUsize = AtomicUsize::new(0);
+/// Source tag for MODE_REQ: 0=ui 1=tray 2=hotkey.
+pub static MODE_REQ_SRC: AtomicUsize = AtomicUsize::new(0);
 
 type HWND = crate::ffi::HANDLE;
 type HICON = crate::ffi::HANDLE;
@@ -169,6 +175,11 @@ fn ctx() -> Option<Context> {
     APP_CTX.lock().unwrap().clone()
 }
 
+/// egui context for the flyout toggle (tray thread → UI thread wake).
+pub fn ctx_for_flyout() -> Option<Context> {
+    ctx()
+}
+
 fn show_main() {
     if let Some(ctx) = ctx() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -184,11 +195,12 @@ fn go_page(p: usize) {
 
 unsafe fn menu(hwnd: HWND) {
     let m = CreatePopupMenu();
-    let items: [(&str, usize); 5] = [
+    let items: [(&str, usize); 6] = [
         ("显示主界面", 901),
-        ("性能切换", 910),
-        ("充电设置", 914),
-        ("断网恢复", 912),
+        ("节能模式", 911),
+        ("均衡模式", 912),
+        ("野兽模式", 913),
+        ("电源与电池", 914),
         ("退出", 900),
     ];
     for (label, id) in items {
@@ -207,9 +219,14 @@ unsafe fn menu(hwnd: HWND) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         901 => show_main(),
-        910 => go_page(pages::PERF),
-        914 => go_page(pages::CHARGE),
-        912 => go_page(pages::NETREPAIR),
+        911..=913 => {
+            MODE_REQ_SRC.store(1, Ordering::Relaxed);
+            MODE_REQ.store((cmd - 910) as usize, Ordering::Relaxed);
+            if let Some(ctx) = ctx() {
+                ctx.request_repaint();
+            }
+        }
+        914 => go_page(pages::POWER),
         _ => {}
     }
 }
@@ -226,7 +243,7 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             TRAY_MSG => {
                 let ev = (l as u32) & 0xFFFF;
                 if ev == WM_LBUTTONUP {
-                    show_main();
+                    crate::ui::flyout::toggle_from_tray_ctx();
                 } else if ev == WM_RBUTTONUP {
                     menu(hwnd);
                 }

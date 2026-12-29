@@ -13,12 +13,85 @@ use pawnio::intel_msr::{
 use pawnio::PawnIoModule;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 const CAP: usize = 60;
 static CORES: OnceLock<usize> = OnceLock::new();
+
+// Scratch channels written by the sampler tick, drained by view().
+static CORE_LOADS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+static SELF_CPU: AtomicF32 = AtomicF32::new(f32::NAN);
+static SELF_MEM: AtomicF32 = AtomicF32::new(f32::NAN);
+static SAMPLE_SECS: AtomicF32 = AtomicF32::new(1.0);
+static SAMPLE_NOTE: AtomicU8 = AtomicU8::new(0);
+static GPU_DED_MB: AtomicF32 = AtomicF32::new(f32::NAN);
+
+/// Minimal atomic f32 (bit-pattern in AtomicU32; relaxed sampler use only).
+pub struct AtomicF32(std::sync::atomic::AtomicU32);
+impl AtomicF32 {
+    pub const fn new(v: f32) -> Self { Self(std::sync::atomic::AtomicU32::new(v.to_bits())) }
+    pub fn load(&self, o: Ordering) -> f32 { f32::from_bits(self.0.load(o)) }
+    pub fn store(&self, v: f32, o: Ordering) { self.0.store(v.to_bits(), o) }
+}
+
+/// Called by the sampler thread each tick: publish self footprint + cadence.
+pub fn publish_meta(self_cpu: f32, self_mem: f32, secs: f32, note: u8) {
+    SELF_CPU.store(self_cpu, Ordering::Relaxed);
+    SELF_MEM.store(self_mem, Ordering::Relaxed);
+    SAMPLE_SECS.store(secs, Ordering::Relaxed);
+    SAMPLE_NOTE.store(note, Ordering::Relaxed);
+}
+
+/// Cadence-only update for the hidden branch (keeps last self readings).
+pub fn publish_meta_last(secs: f32, note: u8) {
+    SAMPLE_SECS.store(secs, Ordering::Relaxed);
+    SAMPLE_NOTE.store(note, Ordering::Relaxed);
+}
+
+fn note_str(v: u8) -> &'static str {
+    match v {
+        1 => "窗口隐藏",
+        2 => "已暂停",
+        _ => "窗口可见",
+    }
+}
+
+/// P/E classification via CPUID leaf 0x1A (Intel hybrid). Enumerates logical
+/// processors by pinning briefly; returns 'P'/'E' per core, '?' when the
+/// probe is unavailable. Cached for the process lifetime.
+pub fn core_kinds() -> &'static [u8] {
+    static KINDS: OnceLock<Vec<u8>> = OnceLock::new();
+    KINDS.get_or_init(|| {
+        let n = *CORES.get_or_init(|| std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1));
+        let mut out = vec![b'?'; n];
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            // leaf 0 max
+            let max = std::arch::x86_64::__cpuid(0).eax;
+            if max < 0x1A {
+                return out;
+            }
+            let h = GetCurrentThread();
+            for (i, slot) in out.iter_mut().enumerate().take(64) {
+                let prev = SetThreadAffinityMask(h, 1usize << i);
+                if prev == 0 {
+                    break;
+                }
+                let r = std::arch::x86_64::__cpuid_count(0x1A, 0);
+                SetThreadAffinityMask(h, prev);
+                let native = (r.eax >> 24) & 0xFF;
+                *slot = match native {
+                    0x40 => b'P',
+                    0x20 => b'E',
+                    _ => b'?',
+                };
+            }
+        }
+        out
+    })
+}
 
 #[derive(Clone)]
 pub struct MonState {
@@ -27,6 +100,22 @@ pub struct MonState {
     pub rw: Vec<f32>,
     pub net: Vec<f32>,
     pub gpu: Vec<f32>,
+    /// Per-logical-core utilization (PDH Processor Information), NaN when absent.
+    pub cores: Vec<f32>,
+    /// 'P' / 'E' / '?' per logical core (CPUID core-type probe).
+    pub core_kinds: Vec<u8>,
+    /// Self footprint: process CPU% (whole machine) and working set MB.
+    pub self_cpu: f32,
+    pub self_mem_mb: f32,
+    /// Current sampler interval in seconds and why (shown in the status bar).
+    pub sample_secs: f32,
+    pub sample_note: &'static str,
+    /// GPU dedicated memory usage in MB (NAN when counters unavailable).
+    pub gpu_ded_mb: f32,
+    /// Battery percent history (slow ring, ~1/min) for the 24h trend.
+    pub batt_hist: Vec<f32>,
+    /// When this snapshot was taken (sparkline scroll interpolation).
+    pub sampled_at: Instant,
     /// CPU temperature in °C (NAN when the sensor is off); drives the warn dot.
     pub temp_c: f32,
     pub sensor_state: u8,
@@ -66,6 +155,15 @@ impl Default for MonState {
             rw: Vec::new(),
             net: Vec::new(),
             gpu: Vec::new(),
+            cores: Vec::new(),
+            core_kinds: Vec::new(),
+            self_cpu: f32::NAN,
+            self_mem_mb: f32::NAN,
+            sample_secs: 1.0,
+            sample_note: "窗口可见",
+            gpu_ded_mb: f32::NAN,
+            batt_hist: Vec::new(),
+            sampled_at: Instant::now(),
             temp_c: f32::NAN,
             sensor_state: 0,
             cards: MonCards::default(),
@@ -102,6 +200,12 @@ struct Monitor {
     c_idle: usize,
     gpu_counters: Vec<(usize, String)>,
     gpu_expand_at: u32,
+    core_counters: Vec<usize>,
+    core_ok: bool,
+    core_tried: bool,
+    gpu_mem_counters: Vec<usize>,
+    gpu_mem_ok: bool,
+    gpu_mem_tried: bool,
     net_buf: Vec<u8>,
     pdh_ok: bool,
     pdh_failed: bool,
@@ -146,6 +250,12 @@ impl Monitor {
             c_idle: 0,
             gpu_counters: Vec::new(),
             gpu_expand_at: 0,
+            core_counters: Vec::new(),
+            core_ok: false,
+            core_tried: false,
+            gpu_mem_counters: Vec::new(),
+            gpu_mem_ok: false,
+            gpu_mem_tried: false,
             net_buf: Vec::new(),
             pdh_ok: false,
             pdh_failed: false,
@@ -260,6 +370,54 @@ impl Monitor {
         Self::push(&mut self.act, act);
         Self::push(&mut self.gpu, gpu);
 
+        // Per-core utilization: individual Processor Information counters
+        // (the ArrayW API crashes natively on this machine, same as GPU #106).
+        if self.pdh_ok && !self.core_tried {
+            self.core_tried = true;
+            let n = *CORES.get_or_init(|| std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1));
+            let mut ok = true;
+            for i in 0..n.min(64) {
+                let path = format!("\\Processor Information(0,{i})\\% Processor Time");
+                let mut h = 0usize;
+                if unsafe { PdhAddEnglishCounterW(self.query, wide(&path).as_ptr(), 0, &mut h) } == 0 {
+                    self.core_counters.push(h);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            self.core_ok = ok && !self.core_counters.is_empty();
+        }
+        if self.core_ok {
+            let mut loads = CORE_LOADS.lock().unwrap_or_else(|e| e.into_inner());
+            for &h in &self.core_counters {
+                loads.push(fmt_counter(h).map(|v| (v as f32).clamp(0.0, 100.0)).unwrap_or(f32::NAN));
+            }
+        }
+
+        // GPU dedicated memory (sum over adapter instances), tried once.
+        if self.pdh_ok && !self.gpu_mem_tried {
+            self.gpu_mem_tried = true;
+            for path in expand_wildcard("\\GPU Adapter Memory(*)\\Dedicated Usage") {
+                let mut h = 0usize;
+                if unsafe { PdhAddEnglishCounterW(self.query, wide(&path).as_ptr(), 0, &mut h) } == 0 {
+                    self.gpu_mem_counters.push(h);
+                }
+            }
+            self.gpu_mem_ok = !self.gpu_mem_counters.is_empty();
+        }
+        if self.gpu_mem_ok {
+            let mut sum = 0.0f64;
+            let mut any = false;
+            for &h in &self.gpu_mem_counters {
+                if let Some(v) = fmt_counter(h) {
+                    sum += v;
+                    any = true;
+                }
+            }
+            GPU_DED_MB.store(if any { (sum / 1_048_576.0) as f32 } else { f32::NAN }, Ordering::Relaxed);
+        }
+
         // Network: GetIfTable byte deltas, exclude software loopback (ifType 24)
         let mut rx = f32::NAN;
         let mut tx = f32::NAN;
@@ -345,6 +503,10 @@ impl Monitor {
         if SENSOR_ON.load(Ordering::Relaxed) {
             let mut g = SENSOR.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rt) = g.as_mut() {
+                // PL1 refresh at ~5s cadence (mode switches change it)
+                if self.pdh_ticks % 5 == 0 {
+                    PL1_W.store(rt.pl1_watts().unwrap_or(f32::NAN), Ordering::Relaxed);
+                }
                 match rt.sample() {
                     Ok((tc, pw, ef)) => {
                         if self.sensor_fails != 0 || !self.temp_c.is_finite() {
@@ -382,6 +544,7 @@ impl Monitor {
             self.temp_c = f32::NAN;
             self.power_w = f32::NAN;
             self.eff_mhz = f32::NAN;
+            PL1_W.store(f32::NAN, Ordering::Relaxed);
         }
     }
 
@@ -398,7 +561,7 @@ impl Monitor {
             // Re-expansion costs 10-50ms with many instances; 45s keeps the
             // process churn coverage without the every-10s spike.
             self.gpu_expand_at = self.pdh_ticks + 45;
-            let paths = expand_gpu_instances();
+            let paths = expand_wildcard("\\GPU Engine(*)\\Utilization Percentage");
             if !paths.is_empty() {
                 unsafe {
                     for (h, _) in &self.gpu_counters {
@@ -471,6 +634,15 @@ impl Monitor {
             rw: self.rw.iter().copied().collect(),
             net: self.net.iter().copied().collect(),
             gpu: self.gpu.iter().copied().collect(),
+            cores: CORE_LOADS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect(),
+            core_kinds: core_kinds().to_vec(),
+            self_cpu: SELF_CPU.load(Ordering::Relaxed),
+            self_mem_mb: SELF_MEM.load(Ordering::Relaxed),
+            sample_secs: SAMPLE_SECS.load(Ordering::Relaxed),
+            sample_note: note_str(SAMPLE_NOTE.load(Ordering::Relaxed)),
+            gpu_ded_mb: GPU_DED_MB.load(Ordering::Relaxed),
+            batt_hist: crate::history::battery_series(),
+            sampled_at: Instant::now(),
             temp_c: self.temp_c,
             sensor_state: if SENSOR_ON.load(Ordering::Relaxed) {
                 1
@@ -780,6 +952,7 @@ const MSR_PKG_THERM: u64 = 0x1B1;
 const MSR_CORE_THERM: u64 = 0x19C;
 const MSR_RAPL_UNIT: u64 = 0x606;
 const MSR_PKG_ENERGY: u64 = 0x611;
+const MSR_PKG_LIMIT: u64 = 0x610;
 const MSR_APERF: u64 = 0xE7;
 const MSR_MPERF: u64 = 0xE8;
 
@@ -787,6 +960,12 @@ static SENSOR_ON: AtomicBool = AtomicBool::new(false);
 static SENSOR_ERR: AtomicBool = AtomicBool::new(false);
 static SENSOR: Mutex<Option<SensorRuntime>> = Mutex::new(None);
 static SENSOR_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PL1_W: AtomicF32 = AtomicF32::new(f32::NAN);
+
+/// Measured package power limit (PL1) in watts; NAN until the sensor runs.
+pub fn pl1_watts() -> f32 {
+    PL1_W.load(Ordering::Relaxed)
+}
 
 pub fn driver_available() -> bool {
     pawnio::is_device_available()
@@ -974,6 +1153,19 @@ impl SensorRuntime {
         read_msr(&self.module, msr)
     }
 
+    /// PKG_POWER_LIMIT: PL1 watts = bits 14:0 × RAPL power unit.
+    fn pl1_watts(&self) -> Option<f32> {
+        let raw = self.read(MSR_PKG_LIMIT).ok()?;
+        let unit_raw = self.read(MSR_RAPL_UNIT).ok()?;
+        let power_unit = 0.5f64.powi((unit_raw & 0xF) as i32);
+        let pl1 = (raw & 0x7FFF) as f64 * power_unit;
+        if pl1 > 0.0 && pl1 < 500.0 {
+            Some(pl1 as f32)
+        } else {
+            None
+        }
+    }
+
     /// One sample: package temp (hottest-core fallback), RAPL package power
     /// (differential across ticks), effective frequency (APERF/MPERF sampled
     /// on a pinned core: per-CPU counters must be diffed on the same CPU).
@@ -1036,10 +1228,10 @@ impl SensorRuntime {
         }
     }
 }
-/// Expand the GPU Engine wildcard into individual English instance paths.
+/// Expand a PDH wildcard path into individual English instance paths.
 /// Multi-string buffer: NUL-separated, double-NUL terminated.
-fn expand_gpu_instances() -> Vec<String> {
-    let w = wide("\\GPU Engine(*)\\Utilization Percentage");
+fn expand_wildcard(path: &str) -> Vec<String> {
+    let w = wide(path);
     let mut size: u32 = 0;
     unsafe {
         let st = PdhExpandWildCardPathW(std::ptr::null(), w.as_ptr(), std::ptr::null_mut(), &mut size, 0);

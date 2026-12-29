@@ -1,3 +1,7 @@
+// GUI subsystem: no console window flashes at logon autostart; CLI output
+// still works when launched from an existing console.
+#![windows_subsystem = "windows"]
+
 mod ffi;
 mod energy;
 mod its;
@@ -9,6 +13,11 @@ mod settings;
 mod saver;
 mod media;
 mod monitor;
+mod events;
+mod selfstat;
+mod procs;
+mod history;
+mod hwinfo;
 mod ui;
 
 use ffi::*;

@@ -99,6 +99,8 @@ extern "system" {
     pub fn RegSetValueExW(key: HANDLE, name: *const u16, reserved: u32, ty: u32, data: *const u8, size: u32) -> i32;
     pub fn RegEnumKeyExW(key: HANDLE, index: u32, name: *mut u16, len: *mut u32, reserved: *mut u32, class: *mut u16, class_len: *mut u32, last_write: *mut c_void) -> i32;
     pub fn RegCloseKey(key: HANDLE) -> i32;
+    #[allow(dead_code)]
+    pub fn RegNotifyChangeKeyValue(key: HANDLE, watch_subtree: i32, filter: u32, event: HANDLE, async_: i32) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -117,3 +119,13 @@ pub fn wide(s: &str) -> Vec<u16> {
 }
 
 pub fn last_err() -> u32 { unsafe { GetLastError() } }
+
+/// Open a folder or file in Explorer (settings “open config dir / log”).
+#[allow(dead_code)]
+pub fn open_in_explorer(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(path)
+        .creation_flags(0x0800_0000)
+        .spawn();
+}

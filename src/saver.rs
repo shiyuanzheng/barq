@@ -86,3 +86,56 @@ pub fn battery_percent() -> Option<u8> {
 pub fn restore() -> Result<(), String> {
     if pc(&["/setactive", BALANCED]) { Ok(()) } else { Err("恢复电源计划失败（powercfg）".into()) }
 }
+
+// ---- charge-to-full-once policy ----
+// Temporarily switch to normal charging, watch for 100% while on AC, then
+// restore the previous mode automatically. Lives on the sampler thread;
+// state is in-memory only (a restart cancels the one-shot, previous mode
+// stays in the driver anyway).
+
+static FULL_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn full_once_active() -> bool {
+    FULL_ONCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Begin the one-shot. Caller must hold admin + the busy slot; the sampler
+/// thread finishes it. Returns Err when the mode write fails.
+/// `prev` is the charge mode to restore afterwards.
+pub fn full_once_start(prev: &str) -> Result<(), String> {
+    let e = crate::energy::Energy::open()?;
+    e.set_charge_mode("normal")?;
+    FULL_ONCE_PREV.lock().unwrap_or_else(|e| e.into_inner()).replace(prev.to_string());
+    FULL_ONCE.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+static FULL_ONCE_PREV: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Sampler-side tick: when full and still on AC, restore the previous mode.
+pub fn full_once_tick() {
+    if !full_once_active() { return; }
+    let full = battery_percent().map(|p| p >= 100).unwrap_or(false);
+    if !full || on_battery() { return; }
+    let prev = FULL_ONCE_PREV.lock().unwrap_or_else(|e| e.into_inner()).take();
+    FULL_ONCE.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mode = prev.unwrap_or_else(|| "conservation".into());
+    match crate::energy::Energy::open().and_then(|e| e.set_charge_mode(&mode)) {
+        Ok(()) => crate::events::log(
+            crate::events::Level::Ok,
+            "policy",
+            format!("battery: full once done, limit restored ({mode})"),
+        ),
+        Err(e) => crate::events::log(
+            crate::events::Level::Err,
+            "policy",
+            format!("battery: restore limit failed: {e}"),
+        ),
+    }
+}
+
+/// Cancel without restoring (user changed the mode manually meanwhile).
+pub fn full_once_cancel() {
+    FULL_ONCE.store(false, std::sync::atomic::Ordering::Relaxed);
+    FULL_ONCE_PREV.lock().unwrap_or_else(|e| e.into_inner()).take();
+}

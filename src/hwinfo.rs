@@ -1,0 +1,222 @@
+//! Hardware inventory for the 硬件信息 page: one-shot WMI snapshot on a
+//! background thread at startup (powershell child process, cached to disk
+//! so subsequent launches are instant), plus battery statics that the
+//! sampler refreshes at a slow cadence. Unreadable fields stay empty and
+//! the UI renders "—" — nothing is fabricated.
+use std::sync::Mutex;
+
+#[derive(Clone, Default)]
+pub struct HwInfo {
+    pub cpu: String,
+    pub cpu_spec: String,
+    pub mem_model: String,
+    pub mem_spec: String,
+    pub disks: Vec<(String, String)>, // (model, spec)
+    pub gpu: String,
+    pub gpu_spec: String,
+    pub wifi: String,
+    pub wifi_spec: String,
+    pub machine: String,
+    pub bios: String,
+    pub ready: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct BattInfo {
+    pub model: String,
+    pub full_mwh: Option<u32>,
+    pub design_mwh: Option<u32>,
+    pub cycles: Option<u32>,
+}
+
+static HW: Mutex<HwInfo> = Mutex::new(HwInfo {
+    cpu: String::new(), cpu_spec: String::new(), mem_model: String::new(), mem_spec: String::new(),
+    disks: Vec::new(), gpu: String::new(), gpu_spec: String::new(), wifi: String::new(),
+    wifi_spec: String::new(), machine: String::new(), bios: String::new(), ready: false,
+});
+static BATT: Mutex<BattInfo> = Mutex::new(BattInfo {
+    model: String::new(), full_mwh: None, design_mwh: None, cycles: None,
+});
+
+pub fn hw() -> HwInfo {
+    HW.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+pub fn battery() -> BattInfo {
+    BATT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn cache_path() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
+    let dir = std::path::Path::new(&base).join("ThinkBookLite");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("hwinfo.txt")
+}
+
+/// Field layout in the cache / PS output: one `key=value` per line; disks
+/// repeat `disk=model|spec`.
+fn parse(s: &str) -> HwInfo {
+    let mut h = HwInfo::default();
+    for line in s.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim().to_string();
+        match k {
+            "cpu" => h.cpu = v,
+            "cpu_spec" => {
+                // ASCII transport: "12 cores / 16 threads / base 2.5 GHz"
+                let parts: Vec<&str> = v.split('/').map(|p| p.trim()).collect();
+                h.cpu_spec = if parts.len() == 3 {
+                    let cores = parts[0].trim_end_matches(" cores");
+                    let threads = parts[1].trim_end_matches(" threads");
+                    let base = parts[2].trim_start_matches("base ");
+                    format!("{cores} 核 · {threads} 线程 · 基准 {base}")
+                } else {
+                    v
+                };
+            }
+            "mem_model" => h.mem_model = v,
+            "mem_spec" => h.mem_spec = v.replace(" / ", " · ").replace(" x ", " × "),
+            "disk" => {
+                if let Some((m, sp)) = v.split_once('|') {
+                    h.disks.push((m.to_string(), sp.to_string()));
+                }
+            }
+            "gpu" => h.gpu = v,
+            "gpu_spec" => h.gpu_spec = v.replace("driver ", "驱动 "),
+            "wifi" => h.wifi = v,
+            "wifi_spec" => h.wifi_spec = v,
+            "machine" => h.machine = v,
+            "bios" => h.bios = v,
+            _ => {}
+        }
+    }
+    h.ready = true;
+    h
+}
+
+const PS_HW: &str = r#"
+$ErrorActionPreference='SilentlyContinue'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$c=Get-CimInstance Win32_Processor|Select-Object -First 1
+"cpu=$($c.Name.Trim())"
+$ghz=$c.MaxClockSpeed/1000
+"cpu_spec=$($c.NumberOfCores) cores / $($c.NumberOfLogicalProcessors) threads / base $ghz GHz"
+$m=Get-CimInstance Win32_PhysicalMemory
+$gb=[math]::Round(($m|Measure-Object Capacity -Sum).Sum/1GB)
+$spd=($m|Select-Object -First 1).ConfiguredClockSpeed
+$mf=($m|Select-Object -First 1).Manufacturer
+"mem_model=$gb GB DDR5"
+"mem_spec=$spd MT/s / $($m.Count) x $([math]::Round(($m|Select-Object -First 1).Capacity/1GB)) GB / $mf"
+Get-CimInstance Win32_DiskDrive|ForEach-Object{
+  $sz=[math]::Round($_.Size/1GB)
+  "disk=$($_.Model.Trim())|$sz GB"
+}
+Get-CimInstance Win32_VideoController|Where-Object{$_.Name -notmatch 'Virtual'}|ForEach-Object{
+  "gpu=$($_.Name.Trim())"
+  "gpu_spec=driver $($_.DriverVersion)"
+}
+$w=Get-CimInstance Win32_NetworkAdapter|Where-Object{$_.PhysicalAdapter -and $_.Name -match 'Wi-Fi|Wireless'}|Select-Object -First 1
+if($w){"wifi=$($w.Name.Trim())";"wifi_spec=WLAN"}
+$cs=Get-CimInstance Win32_ComputerSystem
+"machine=$($cs.SystemFamily) ($($cs.Model))"
+$b=Get-CimInstance Win32_BIOS
+"bios=$($b.SMBIOSBIOSVersion)"
+"#;
+
+/// Kick off the one-shot inventory (background thread). Cache first.
+pub fn start() {
+    if let Ok(s) = std::fs::read_to_string(cache_path()) {
+        if s.contains("cpu=") {
+            *HW.lock().unwrap_or_else(|e| e.into_inner()) = parse(&s);
+            // still refresh in background (hardware may have changed)
+        }
+    }
+    std::thread::spawn(|| {
+        if let Some(s) = run_ps(PS_HW) {
+            if s.contains("cpu=") {
+                let _ = std::fs::write(cache_path(), &s);
+                *HW.lock().unwrap_or_else(|e| e.into_inner()) = parse(&s);
+            }
+        }
+        refresh_battery();
+    });
+}
+
+const PS_BATT: &str = r#"
+$ErrorActionPreference='SilentlyContinue'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$b=Get-CimInstance Win32_Battery|Select-Object -First 1
+"model=$($b.Name)"
+$f=Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity|Select-Object -First 1
+"full=$($f.FullChargedCapacity)"
+$c=Get-CimInstance -Namespace root/wmi -ClassName BatteryCycleCount|Select-Object -First 1
+"cycles=$($c.CycleCount)"
+$d=Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData|Select-Object -First 1
+"design=$($d.DesignedCapacity)"
+"#;
+
+/// Slow refresh (sampler calls every ~5 min).
+pub fn refresh_battery() {
+    let Some(s) = run_ps(PS_BATT) else { return };
+    let mut b = BATT.lock().unwrap_or_else(|e| e.into_inner());
+    for line in s.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k {
+            "model" => b.model = v.to_string(),
+            "full" => b.full_mwh = v.parse().ok().filter(|&x| x > 0),
+            "cycles" => b.cycles = v.parse().ok(),
+            "design" => b.design_mwh = v.parse().ok().filter(|&x| x > 0),
+            _ => {}
+        }
+    }
+}
+
+fn run_ps(script: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if !out.status.success() && out.stdout.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Clipboard copy (CF_UNICODETEXT), for 复制配置.
+pub fn copy_text(text: &str) -> Result<(), String> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
+        fn GlobalLock(mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn GlobalUnlock(mem: *mut std::ffi::c_void) -> i32;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 2;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("无法打开剪贴板".into());
+        }
+        let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        if mem.is_null() {
+            CloseClipboard();
+            return Err("剪贴板内存分配失败".into());
+        }
+        let ptr = GlobalLock(mem) as *mut u16;
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        GlobalUnlock(mem);
+        EmptyClipboard();
+        let ok = !SetClipboardData(CF_UNICODETEXT, mem).is_null();
+        CloseClipboard();
+        if ok { Ok(()) } else { Err("写入剪贴板失败".into()) }
+    }
+}

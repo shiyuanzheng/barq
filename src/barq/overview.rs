@@ -342,6 +342,10 @@ fn telemetry_grid(
         }))
 }
 
+pub fn per_core_bars_pub(cores: &[f32], kinds: &[u8]) -> impl IntoElement {
+    per_core_bars(cores, kinds)
+}
+
 fn per_core_bars(cores: &[f32], kinds: &[u8]) -> impl IntoElement {
     div()
         .grid()

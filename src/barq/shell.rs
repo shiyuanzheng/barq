@@ -372,15 +372,4 @@ fn sample_seg(ix: usize, cx: &mut Context<super::BarqApp>) -> impl IntoElement {
         }))
 }
 
-/// Placeholder page for phase-2 migrations.
-pub fn migrating_page(label: &str) -> impl IntoElement {
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(8.))
-        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(tok::muted()).child(label.to_string()))
-        .child(div().text_size(px(12.5)).text_color(tok::faint()).child("迁移中 · 第 2 期实现"))
-}
+

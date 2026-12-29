@@ -2,11 +2,15 @@
 //! flyout + OSD window management, tray integration, Barq rename.
 //! Phase 1: skeleton + overview real data + decision-gate measurements.
 pub mod actions;
+pub mod drawer;
+pub mod overlays;
 pub mod overview;
+pub mod pages;
 pub mod sampler;
 pub mod shell;
 pub mod state;
 pub mod theme;
+pub mod widgets;
 pub mod osd_state;
 
 use crate::{events, net, settings, tray};
@@ -140,6 +144,7 @@ pub struct BarqApp {
     snap: Arc<Mutex<Snapshot>>,
     slow: Arc<Mutex<Slow>>,
     start: Instant,
+    focus_handle: gpui_kit::FocusHandle,
     flyout_handle: Option<gpui_kit::AnyWindowHandle>,
     osd_handle: Option<gpui_kit::AnyWindowHandle>,
     osd_until: Option<Instant>,
@@ -234,6 +239,15 @@ impl BarqApp {
                         this.toggle_flyout(cx);
                     }).ok();
                 }
+                // Drain sensor events into toasts.
+                if let Some(ev) = crate::monitor::take_sensor_event() {
+                    let s_ev = slow3.clone();
+                    weak2.update(cx, |_, cx| {
+                        toast(&mut s_ev.lock().unwrap_or_else(|e| e.into_inner()), ev, true);
+                        cx.notify();
+                    }).ok();
+                    got_notify = true;
+                }
                 // OSD lifecycle.
                 weak2.update(cx, |this, cx| {
                     this.sync_osd(cx);
@@ -269,10 +283,14 @@ impl BarqApp {
             });
         }
 
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
         Self {
             snap,
             slow,
             start: Instant::now(),
+            focus_handle,
             flyout_handle: None,
             osd_handle: None,
             osd_until: None,
@@ -429,7 +447,14 @@ impl Render for BarqApp {
         let slow = self.slow.clone();
         let snap_arc = self.snap.clone();
 
+        let drawer_el = drawer::draw(&snap, &slow, cx);
+        let palette_el = overlays::palette(&snap_arc, &slow, cx);
+        let modal_el = overlays::sensor_modal(&slow, cx);
+        let toasts_el = overlays::toasts(&slow, cx);
+
         div()
+            .id("barq-root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -437,6 +462,66 @@ impl Render for BarqApp {
             .text_color(theme::tok::text())
             .font(theme::ui_font())
             .text_size(px(14.))
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                let ks = &ev.keystroke;
+                let key = ks.key.as_str();
+                if ks.modifiers.control && key == "k" {
+                    let mut g = this.slow.lock().unwrap_or_else(|e| e.into_inner());
+                    g.palette_open = !g.palette_open;
+                    g.palette_query.clear();
+                    g.palette_focus = true;
+                    cx.notify();
+                    return;
+                }
+                if ks.modifiers.control && key == "," {
+                    tray::PAGE.store(SETTINGS, Ordering::Relaxed);
+                    cx.notify();
+                    return;
+                }
+                let palette_open = this.slow.lock().unwrap_or_else(|e| e.into_inner()).palette_open;
+                if palette_open {
+                    if key == "escape" {
+                        this.slow.lock().unwrap_or_else(|e| e.into_inner()).palette_open = false;
+                        cx.notify();
+                    } else if key == "backspace" {
+                        this.slow.lock().unwrap_or_else(|e| e.into_inner()).palette_query.pop();
+                        cx.notify();
+                    } else if key == "enter" {
+                        overlays::palette_run_first(&this.snap, &this.slow);
+                        cx.notify();
+                    } else if !ks.modifiers.control && !ks.modifiers.alt {
+                        if let Some(ch) = ks.key_char.as_deref() {
+                            this.slow.lock().unwrap_or_else(|e| e.into_inner()).palette_query.push_str(ch);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                if key == "escape" {
+                    let mut g = this.slow.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.sensor_modal {
+                        g.sensor_modal = false;
+                        cx.notify();
+                    } else if g.drawer.is_some() {
+                        g.drawer = None;
+                        cx.notify();
+                    }
+                    return;
+                }
+                if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift {
+                    let mode = match key {
+                        "1" => Some("saving"),
+                        "2" => Some("intelligent"),
+                        "3" => Some("performance"),
+                        _ => None,
+                    };
+                    if let Some(m) = mode {
+                        actions::switch_mode(m, "ui", &this.snap, &this.slow);
+                        cx.notify();
+                    }
+                }
+            }))
             .child(shell::titlebar(self.start, cx))
             .child(shell::status_bar(&snap, self.start))
             .child(
@@ -456,17 +541,21 @@ impl Render for BarqApp {
                             .overflow_y_scrollbar()
                             .map(|this| match page {
                                 OVERVIEW => this.child(overview::page(&snap, &snap_arc, &slow, cx)),
-                                PERF => this.child(shell::migrating_page("性能")),
-                                NETWORK => this.child(shell::migrating_page("网络")),
-                                POWER => this.child(shell::migrating_page("电源与电池")),
-                                AV => this.child(shell::migrating_page("音视频")),
-                                HARDWARE => this.child(shell::migrating_page("硬件信息")),
-                                CLEAN => this.child(shell::migrating_page("清理")),
-                                _ => this.child(shell::migrating_page("设置")),
+                                PERF => this.child(pages::perf::page(&snap, &snap_arc, &slow, cx)),
+                                NETWORK => this.child(pages::network::page(&snap, &slow, cx)),
+                                POWER => this.child(pages::power::page(&snap, &snap_arc, &slow, cx)),
+                                AV => this.child(pages::av::page(&snap, &slow, cx)),
+                                HARDWARE => this.child(pages::hardware::page(&snap, &slow, cx)),
+                                CLEAN => this.child(pages::cleanup::page(&slow, cx)),
+                                _ => this.child(pages::settings::page(&snap, &slow, cx)),
                             })
                     )
                     .child(shell::right_rail(&snap, &slow, cx))
             )
+            .when_some(drawer_el, |d, el| d.child(el))
+            .when_some(palette_el, |d, el| d.child(el))
+            .when_some(modal_el, |d, el| d.child(el))
+            .when_some(toasts_el, |d, el| d.child(el))
     }
 }
 

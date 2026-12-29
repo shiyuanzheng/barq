@@ -12,8 +12,8 @@ use crate::ffi::{
 static MONITOR_ON: AtomicBool = AtomicBool::new(false);
 static REPAIR_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_REPAIR: AtomicU64 = AtomicU64::new(0);
-/// Raised when auto repair gave up after repeated failures; surfaced through
-/// diag() row 7 and monitor_notice() (ui.rs snapshot wiring is coordinator's call).
+/// Raised when auto repair gave up after repeated failures; surfaced as
+/// diag() row 7 via monitor_notice() (kept private per coordinator decision).
 static REPAIR_STALLED: AtomicBool = AtomicBool::new(false);
 
 /// Dual public probes: only when BOTH fail is the internet considered down.
@@ -190,9 +190,8 @@ pub fn set_repair_count(n: u64) { REPAIR_COUNT.store(n, Ordering::Relaxed); }
 pub fn monitor_on() -> bool { MONITOR_ON.load(Ordering::Relaxed) }
 
 /// Manual-intervention hint when auto repair gave up after repeated failures
-/// (#9-3c). Also rendered as the 7th diag() row; coordinator may additionally
-/// wire it into the ui.rs net-page snapshot.
-pub fn monitor_notice() -> &'static str {
+/// (#9-3c), rendered as the 7th diag() row.
+fn monitor_notice() -> &'static str {
     if REPAIR_STALLED.load(Ordering::Relaxed) {
         "自动断网修复连续失败，请手动执行「网络修复」（非管理员可能被拒绝）"
     } else {
@@ -232,9 +231,10 @@ fn monitor_loop() {
     loop {
         std::thread::sleep(Duration::from_secs(30));
         if !MONITOR_ON.load(Ordering::Relaxed) { fail_streak = 0; continue; }
-        let t = now_secs();
-        // a loop gap far beyond the 30s cadence = we were suspended (asleep):
-        // warm up again instead of racing the system's own reconnect
+        // monotonic gap detection (#31-N3): GetTickCount64 keeps counting
+        // across suspend and ignores NTP clock steps; a gap far beyond the
+        // 30s cadence = we were asleep — warm up instead of racing the reconnect
+        let t = boot_age_secs();
         let gap = t.saturating_sub(last_tick);
         last_tick = t;
         if !saw_tick || gap > 120 { saw_tick = true; fail_streak = 0; continue; }

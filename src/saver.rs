@@ -64,8 +64,10 @@ pub fn apply(mode: &str) -> Result<(), String> {
     // cap max processor state on battery for extreme mode
     let cap = if mode == "extreme" { "60" } else { "100" };
     // SUB_PROCESSOR / PROCTHROTTLEMAX, DC (battery)
+    // cap 调优尽力而为：计划已切换成功，cap 写失败不做回滚（避免引入更多写操作）；
+    // 但最后的重新激活必须成功，否则新模式未真正生效，不能报 Ok。
     pc(&["/setdcvalueindex", guid, "54533251-82be-4824-96c1-47b60b740d00", "bc5038f7-23e0-4960-96da-33abaf5935ec", cap]);
-    pc(&["/setactive", guid]);
+    if !pc(&["/setactive", guid]) { return Err("重新激活电源计划失败（powercfg）".into()); }
     Ok(())
 }
 
@@ -81,4 +83,6 @@ pub fn battery_percent() -> Option<u8> {
     }
 }
 
-pub fn restore() { let _ = pc(&["/setactive", BALANCED]); }
+pub fn restore() -> Result<(), String> {
+    if pc(&["/setactive", BALANCED]) { Ok(()) } else { Err("恢复电源计划失败（powercfg）".into()) }
+}

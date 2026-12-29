@@ -238,21 +238,26 @@ pub fn open_intel_graphics() {
 
 /// Restart Audiosrv so endpoint FX properties are re-read (used by denoise).
 /// Waits until the service is really stopped before starting (no fixed sleep)
-/// and verifies RUNNING — every step's failure propagates (#9-1).
+/// and verifies RUNNING; on any failure it still tries to bring the service
+/// back to RUNNING before returning Err — same policy as dax_edit (#9-1, #31-N5).
 fn restart_audio() -> Result<(), String> {
     if !svc_ctl("Audiosrv", false) {
         return Err("停止音频服务失败，请稍后重试".into());
     }
-    if !svc_wait("Audiosrv", "stopped", 8000) {
-        return Err("停止音频服务超时，请稍后重试".into());
+    let stopped = svc_wait("Audiosrv", "stopped", 8000);
+    if stopped && svc_ctl("Audiosrv", true) && svc_wait("Audiosrv", "running", 8000) {
+        return Ok(());
     }
-    if !svc_ctl("Audiosrv", true) {
-        return Err("启动音频服务失败，请手动启动 Windows Audio 服务".into());
+    // Best-effort recovery: never leave Audiosrv stopped. Retry start once
+    // more, then verify running; report whether recovery succeeded.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let recovered = svc_ctl("Audiosrv", true) && svc_wait("Audiosrv", "running", 8000);
+    let reason = if stopped { "启动音频服务失败" } else { "停止音频服务超时" };
+    if recovered {
+        Err(format!("{reason}；已自动恢复运行，但重启未完成，请重试"))
+    } else {
+        Err(format!("{reason}；已尝试恢复运行仍失败，请手动启动 Windows Audio 服务"))
     }
-    if !svc_wait("Audiosrv", "running", 8000) {
-        return Err("音频服务未能恢复运行，请检查服务状态".into());
-    }
-    Ok(())
 }
 
 // ---- Speaker voice isolation (approximation via Windows audio enhancements off) ----
@@ -285,7 +290,13 @@ fn fx_disable_write(on: bool) -> Result<(), String> {
             let mut len = name.len() as u32;
             let rc = RegEnumKeyExW(root, idx, name.as_mut_ptr(), &mut len,
                 std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-            if rc != 0 { break; } // 259 = no more items; anything else stops too
+            if rc == 259 { break; } // ERROR_NO_MORE_ITEMS: enumeration complete
+            if rc != 0 {
+                // unexpected error: record it and stop enumerating; the tail
+                // below reports it together with any failed endpoint writes
+                failed.push(format!("枚举第 {idx} 项失败(err={rc})"));
+                break;
+            }
             idx += 1;
             let endpoint = String::from_utf16_lossy(&name[..len as usize]);
             let mut fx: HANDLE = std::ptr::null_mut();
@@ -304,7 +315,7 @@ fn fx_disable_write(on: bool) -> Result<(), String> {
         if failed.is_empty() {
             Ok(())
         } else {
-            Err(format!("写入音频增强设置失败（需管理员权限），{} 个端点未写入: {}",
+            Err(format!("写入音频增强设置失败（需管理员权限），{} 项未完成: {}",
                 failed.len(), failed.join(", ")))
         }
     }

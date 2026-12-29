@@ -61,6 +61,57 @@ pub(crate) fn need_admin(args: &[String]) {
     }
 }
 
+/// Elevate race gate: the non-admin process exits right after spawning the
+/// elevated one, so the single-instance mutex may still be held for a moment
+/// when the new instance starts. Probe the mutex with short retries before
+/// tray::instance_running() decides; a probe that acquires the mutex proves
+/// the previous owner is gone. The probe handle is closed immediately so the
+/// lifetime mutex in tray.rs can still be taken afterwards.
+pub(crate) fn wait_single_instance() {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(sa: *mut std::ffi::c_void, initial_owner: i32, name: *const u16) -> HANDLE;
+    }
+    for _ in 0..5 {
+        let h = unsafe {
+            CreateMutexW(
+                std::ptr::null_mut(),
+                1,
+                wide("Local\\ThinkBookLiteSingleInstance").as_ptr(),
+            )
+        };
+        if h.is_null() {
+            return; // cannot probe; leave the decision to tray.rs
+        }
+        if ffi::last_err() != ERROR_ALREADY_EXISTS {
+            unsafe { ffi::CloseHandle(h) }; // we owned it briefly: previous instance is gone
+            return;
+        }
+        unsafe { ffi::CloseHandle(h) };
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
+/// GUI elevate hand-off: destroy the tray icon window of the dying instance
+/// before exit so the new elevated process never wakes a window that is about
+/// to vanish (N2). Runs its WM_DESTROY handler on the tray thread (icon
+/// removed, message loop quits); best-effort, no-op if the window is gone.
+pub(crate) fn shutdown_tray_window() {
+    const WM_CLOSE: u32 = 0x0010;
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class: *const u16, name: *const u16) -> HANDLE;
+        fn PostMessageW(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> i32;
+    }
+    unsafe {
+        let h = FindWindowW(wide("TBLiteTray").as_ptr(), std::ptr::null());
+        if !h.is_null() {
+            PostMessageW(h, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("tray");
@@ -182,7 +233,13 @@ fn cmd_dolby(v: &str) {
 
 fn cmd_saver(v: &str) {
     match v {
-        "off" => { settings::set_bool("saver_on", false); saver::restore(); println!("智能续航已关闭"); }
+        "off" => {
+            // Persist only after restore succeeded (#9 residue).
+            match saver::restore() {
+                Ok(()) => { settings::set_bool("saver_on", false); println!("智能续航已关闭"); }
+                Err(e) => { eprintln!("失败: {e}"); std::process::exit(1); }
+            }
+        }
         "on" | "balanced" | "extreme" => {
             let mode = if v == "extreme" { "extreme" } else { "balanced" };
             match saver::apply(mode) {

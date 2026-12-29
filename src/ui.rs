@@ -234,6 +234,7 @@ struct Slow {
     speed: Option<String>,
     speed_running: bool,
     busy: Option<String>,
+    busy_at: Option<Instant>,
     toasts: Vec<Toast>,
 }
 
@@ -241,23 +242,45 @@ fn toast(slow: &mut Slow, msg: impl Into<String>, err: bool) {
     slow.toasts.push(Toast { msg: msg.into(), err, at: Instant::now() });
 }
 
+/// Busy-slot watchdog: a bg thread that panics while holding the slot would
+/// leave every write button disabled forever. Claims older than this are
+/// treated as abandoned and may be re-claimed. All real operations finish
+/// well within it (longest chain: dolby stop/edit/start ≈ 16s).
+const BUSY_MAX: Duration = Duration::from_secs(60);
+
+/// Expire an abandoned busy claim (caller holds the lock).
+fn expire_busy(g: &mut Slow) {
+    if let Some(at) = g.busy_at {
+        if at.elapsed() >= BUSY_MAX {
+            g.busy = None;
+            g.busy_at = None;
+        }
+    }
+}
+
 /// Atomically claim the global busy slot: rejects the action when another
 /// write operation is still in flight (no interleaved IOCTL/service sequences).
 fn claim_busy(slow: &Arc<Mutex<Slow>>, msg: &str) -> bool {
     let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
+    expire_busy(&mut g);
     if g.busy.is_some() {
         return false;
     }
     g.busy = Some(msg.into());
+    g.busy_at = Some(Instant::now());
     true
 }
 
 fn release_busy(slow: &Arc<Mutex<Slow>>) {
-    slow.lock().unwrap_or_else(|e| e.into_inner()).busy = None;
+    let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
+    g.busy = None;
+    g.busy_at = None;
 }
 
 fn is_busy(slow: &Arc<Mutex<Slow>>) -> bool {
-    slow.lock().unwrap_or_else(|e| e.into_inner()).busy.is_some()
+    let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
+    expire_busy(&mut g);
+    g.busy.is_some()
 }
 
 // ---------- labels ----------
@@ -325,7 +348,7 @@ fn page_sub(snap: &Snapshot, p: usize) -> String {
             }
         }
         NETREPAIR => if snap.net_monitor { "开".into() } else { "关".into() },
-        NETDIAG => "6 项检测".into(),
+        NETDIAG => "7 项检测".into(),
         CHARGE => charge_cn(&snap.charge).into(),
         FLIP => match snap.flip {
             Some(true) => "开".into(),
@@ -357,7 +380,17 @@ fn is_admin() -> bool {
 /// missing exe path) surface a toast instead of silently exiting.
 fn elevate(slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
     match crate::elevate(&["tray".to_string()]) {
-        Ok(()) => std::process::exit(0),
+        Ok(()) => {
+            // Tear this process down BEFORE exiting so the new elevated
+            // instance never sees a dying-but-alive tray window (N2):
+            // hide the viewport, destroy the tray icon window (WM_DESTROY
+            // removes the icon and quits its message loop), give the window
+            // procedure a moment to run, then exit.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            crate::shutdown_tray_window();
+            std::thread::sleep(Duration::from_millis(150));
+            std::process::exit(0);
+        }
         Err(e) => {
             toast(&mut slow.lock().unwrap_or_else(|e| e.into_inner()), format!("提权失败：{e}"), true);
             ctx.request_repaint();
@@ -401,6 +434,10 @@ pub fn run() {
     }));
     net::set_repair_count(settings::get_u64("net_repair_count", 0));
     net::start_monitor(settings::get_bool("net_monitor", true));
+    // Elevate race: the previous process exits right after launching the
+    // elevated one, so the single-instance mutex may still be held for a
+    // moment — probe with short retries before deciding.
+    crate::wait_single_instance();
     if tray::instance_running() {
         return;
     }
@@ -933,8 +970,15 @@ fn page_saver(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: 
                         }
                     }
                 } else {
-                    saver::restore();
-                    settings::set_bool("saver_on", false);
+                    // Persist only after restore succeeded: a failed powercfg
+                    // must not leave the UI claiming "off".
+                    match saver::restore() {
+                        Ok(()) => settings::set_bool("saver_on", false),
+                        Err(e) => {
+                            let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                            toast(&mut g, e, true);
+                        }
+                    }
                 }
                 release_busy(&s2);
                 c2.request_repaint();
@@ -1081,17 +1125,21 @@ fn page_netdiag(ui: &mut egui::Ui, _snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ct
     header(ui, _snap, NETDIAG, None);
     ui.label(egui::RichText::new("检测网络连接状态，发现网络问题并尝试修复").color(t().text2));
     divider(ui);
-    // Borrow the slow state under the lock: the diag rows can be sizeable and
-    // this runs every frame; bg threads only hold the lock briefly.
-    let g = slow.lock().unwrap_or_else(|e| e.into_inner());
-    if g.diag_running {
+    // Snapshot the slow fields under a short-lived lock, then drop the guard:
+    // button handlers below call start_diag / claim_busy which lock the same
+    // non-reentrant mutex — holding the guard across them deadlocks (N1).
+    let (diag, diag_running, busy, speed, speed_running) = {
+        let g = slow.lock().unwrap_or_else(|e| e.into_inner());
+        (g.diag.clone(), g.diag_running, g.busy.is_some(), g.speed.clone(), g.speed_running)
+    };
+    if diag_running {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(16.0));
             ui.label(egui::RichText::new("正在进行网络诊断，请稍候…").color(t().accent));
         });
         return;
     }
-    match &g.diag {
+    match &diag {
         None => {
             if btn(ui, "开始诊断", true, true).clicked() {
                 start_diag(ctx, slow);
@@ -1110,18 +1158,18 @@ fn page_netdiag(ui: &mut egui::Ui, _snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ct
                 if btn(ui, "重新诊断", false, true).clicked() {
                     start_diag(ctx, slow);
                 }
-                if btn(ui, "一键修复", true, g.busy.is_none()).clicked()
+                if btn(ui, "一键修复", true, !busy).clicked()
                     && need_admin(slow, ctx)
                     && claim_busy(slow, "正在深度修复…")
                 {
                     start_deep_repair(ctx, slow);
                 }
-                if let Some(s) = &g.speed {
+                if let Some(s) = &speed {
                     ui.label(egui::RichText::new(s).text_style(egui::TextStyle::Monospace).color(t().accent));
                 }
             });
             ui.add_space(8.0);
-            if btn(ui, if g.speed_running { "测速中…" } else { "网络测速" }, false, !g.speed_running)
+            if btn(ui, if speed_running { "测速中…" } else { "网络测速" }, false, !speed_running)
                 .clicked()
             {
                 let mut gg = slow.lock().unwrap_or_else(|e| e.into_inner());

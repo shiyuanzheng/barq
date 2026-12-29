@@ -56,7 +56,7 @@ impl Energy {
             "rapid" => &[0x05, 0x07],
             _ => return Err(format!("未知充电模式: {mode}")),
         };
-        for c in cmds { let _ = self.call(IOCTL_CHARGE_MODE, *c); }
+        for c in cmds { self.call(IOCTL_CHARGE_MODE, *c)?; }
         // confirm
         for _ in 0..10 {
             if self.charge_mode()? == mode { return Ok(()); }

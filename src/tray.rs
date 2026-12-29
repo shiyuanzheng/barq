@@ -1,11 +1,11 @@
-#![allow(non_snake_case, static_mut_refs)]
+#![allow(non_snake_case)]
 //! Win32 tray icon on its own thread: Shell_NotifyIconW + right-click menu +
 //! single-instance wake. UI rendering lives in ui.rs (egui/eframe).
 use crate::ffi::wide;
 use eframe::egui::{self, Context};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, Once};
 
 /// Navigation requested by tray menu / card clicks. 0 = overview.
 pub static PAGE: AtomicUsize = AtomicUsize::new(0);
@@ -31,6 +31,8 @@ type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
 
+const WM_NULL: u32 = 0x0000;
+const WM_CLOSE: u32 = 0x0010;
 const WM_DESTROY: u32 = 0x0002;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
@@ -43,6 +45,10 @@ const NIF_MESSAGE: u32 = 1;
 const NIF_ICON: u32 = 2;
 const NIF_TIP: u32 = 4;
 const IDI_APPLICATION: usize = 32512;
+const GWLP_USERDATA: i32 = -21;
+
+/// RegisterWindowMessageW("TaskbarCreated") 的消息号，托盘线程启动时填入。
+static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 struct WNDCLASSW {
@@ -93,6 +99,7 @@ struct MSG {
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassW(wc: *const WNDCLASSW) -> u16;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
     fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: HMENU, inst: HINSTANCE, param: *mut c_void) -> HWND;
     fn DefWindowProcW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT;
     fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
@@ -109,6 +116,8 @@ extern "system" {
     fn DestroyMenu(menu: HMENU) -> i32;
     fn LoadIconW(inst: HINSTANCE, id: usize) -> HICON;
     fn PostMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i32;
+    fn GetWindowLongPtrW(hwnd: HWND, idx: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: HWND, idx: i32, value: isize) -> isize;
 }
 #[link(name = "shell32")]
 extern "system" {
@@ -123,7 +132,6 @@ extern "system" {
 }
 
 static APP_CTX: Mutex<Option<Context>> = Mutex::new(None);
-static mut NID: Option<NOTIFYICONDATAW> = None;
 
 /// Spawn the tray thread once the egui context exists.
 pub fn spawn(ctx: Context) {
@@ -137,26 +145,24 @@ pub fn spawn(ctx: Context) {
 /// Returns true when another live instance holds the mutex; the wake via
 /// FindWindowW is best-effort and never decides this check.
 pub fn instance_running() -> bool {
-    static mut MUTEX: crate::ffi::HANDLE = std::ptr::null_mut();
-    unsafe {
-        if MUTEX.is_null() {
-            MUTEX = CreateMutexW(
-                std::ptr::null_mut(),
-                1,
-                wide("Local\\ThinkBookLiteSingleInstance").as_ptr(),
-            );
-        }
-        if crate::ffi::GetLastError() == ERROR_ALREADY_EXISTS {
-            eprintln!("thinkbook-lite: another instance holds the mutex; waking it and exiting");
+    static INIT: Once = Once::new();
+    static OTHER: AtomicBool = AtomicBool::new(false);
+    INIT.call_once(|| unsafe {
+        // 句柄刻意不关闭：命名互斥体随本进程存活，进程退出时由系统释放。
+        let h = CreateMutexW(std::ptr::null_mut(), 1, wide("Local\\ThinkBookLiteSingleInstance").as_ptr());
+        OTHER.store(!h.is_null() && crate::ffi::last_err() == ERROR_ALREADY_EXISTS, Ordering::Relaxed);
+    });
+    if OTHER.load(Ordering::Relaxed) {
+        eprintln!("thinkbook-lite: another instance holds the mutex; waking it and exiting");
+        unsafe {
             let h = FindWindowW(wide("TBLiteTray").as_ptr(), std::ptr::null());
             if !h.is_null() {
                 PostMessageW(h, WAKE_MSG, 0, 0);
             }
-            true
-        } else {
-            false
         }
+        return true;
     }
+    false
 }
 
 fn ctx() -> Option<Context> {
@@ -192,10 +198,13 @@ unsafe fn menu(hwnd: HWND) {
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(m, 0x100 | 2, pt.x, pt.y, 0, hwnd, std::ptr::null());
+    // MSDN：TrackPopupMenu 返回后必须补发 WM_NULL，否则菜单收不起来、下一次点击会被吞。
+    PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);
     match cmd {
+        // 退出走消息循环统一处理，避免在 wndproc 里直接 DestroyWindow 造成重入。
         900 => {
-            DestroyWindow(hwnd);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         901 => show_main(),
         910 => go_page(pages::PERF),
@@ -203,6 +212,12 @@ unsafe fn menu(hwnd: HWND) {
         912 => go_page(pages::NETREPAIR),
         _ => {}
     }
+}
+
+/// NID 存在窗口实例（GWLP_USERDATA）里；wndproc 只在创建窗口的托盘线程上运行，
+/// 单线程访问裸指针是安全的，以此替代原 static mut。
+unsafe fn nid_ptr(hwnd: HWND) -> *mut NOTIFYICONDATAW {
+    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NOTIFYICONDATAW
 }
 
 extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -221,11 +236,26 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 show_main();
                 0
             }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
+                0
+            }
             WM_DESTROY => {
-                if let Some(nid) = NID.as_mut() {
-                    Shell_NotifyIconW(NIM_DELETE, nid);
+                let p = nid_ptr(hwnd);
+                if !p.is_null() {
+                    Shell_NotifyIconW(NIM_DELETE, p);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(p));
                 }
                 PostQuitMessage(0);
+                0
+            }
+            // explorer 重启后任务栏重建并广播 TaskbarCreated：重新 NIM_ADD 恢复图标。
+            _ if msg != 0 && msg == TASKBAR_MSG.load(Ordering::Relaxed) => {
+                let p = nid_ptr(hwnd);
+                if !p.is_null() {
+                    Shell_NotifyIconW(NIM_ADD, p);
+                }
                 0
             }
             _ => DefWindowProcW(hwnd, msg, w, l),
@@ -235,6 +265,7 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 
 unsafe fn tray_thread() {
     let inst = GetModuleHandleW(std::ptr::null());
+    TASKBAR_MSG.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
     let class = wide("TBLiteTray");
     let wc = WNDCLASSW {
         style: 0,
@@ -248,7 +279,10 @@ unsafe fn tray_thread() {
         lpszMenuName: std::ptr::null(),
         lpszClassName: class.as_ptr(),
     };
-    RegisterClassW(&wc);
+    if RegisterClassW(&wc) == 0 {
+        eprintln!("thinkbook-lite: RegisterClassW(TBLiteTray) failed err={}", crate::ffi::last_err());
+        return;
+    }
     let hwnd = CreateWindowExW(
         0,
         class.as_ptr(),
@@ -263,6 +297,10 @@ unsafe fn tray_thread() {
         inst,
         std::ptr::null_mut(),
     );
+    if hwnd.is_null() {
+        eprintln!("thinkbook-lite: CreateWindowExW(TBLiteTrayHost) failed err={}", crate::ffi::last_err());
+        return;
+    }
 
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -275,13 +313,14 @@ unsafe fn tray_thread() {
     for (i, c) in tip.iter().enumerate().take(127) {
         nid.szTip[i] = *c;
     }
-    if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
+    let nid_ptr = Box::into_raw(Box::new(nid));
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, nid_ptr as isize);
+    if Shell_NotifyIconW(NIM_ADD, nid_ptr) == 0 {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
+        if Shell_NotifyIconW(NIM_ADD, nid_ptr) == 0 {
             eprintln!("thinkbook-lite: Shell_NotifyIconW(NIM_ADD) failed twice; tray icon unavailable");
         }
     }
-    NID = Some(nid);
 
     let mut m: MSG = std::mem::zeroed();
     while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {

@@ -1,15 +1,23 @@
 //! App settings persisted at %LOCALAPPDATA%\ThinkBookLite\settings.ini (simple key=value).
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 fn path() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
-    let dir = std::path::Path::new(&base).join("ThinkBookLite");
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join("settings.ini")
+    std::path::Path::new(&base).join("ThinkBookLite").join("settings.ini")
 }
 
-static CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+struct Cache {
+    map: HashMap<String, String>,
+    mtime: Option<SystemTime>,
+}
+
+static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+fn file_mtime() -> Option<SystemTime> {
+    std::fs::metadata(path()).ok().and_then(|m| m.modified().ok())
+}
 
 fn load() -> HashMap<String, String> {
     let mut m = HashMap::new();
@@ -23,22 +31,42 @@ fn load() -> HashMap<String, String> {
     m
 }
 
+// mtime 变化即整体失效重读：提权 CLI 等外部进程写完 settings.ini 后，本进程能立刻看到。
+fn ensure_loaded(g: &mut Option<Cache>) -> &mut Cache {
+    let cur = file_mtime();
+    if g.as_ref().map_or(true, |c| c.mtime != cur) {
+        let map = load();
+        *g = Some(Cache { map, mtime: cur });
+    }
+    g.as_mut().unwrap()
+}
+
 fn save(m: &HashMap<String, String>) {
     let s: String = m.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-    let _ = std::fs::write(path(), s);
+    let p = path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = p.with_extension("ini.tmp");
+    // 先写临时文件再 rename 原子替换，写一半被杀不会损坏既有配置；失败必须报出来。
+    let ok = std::fs::write(&tmp, &s).is_ok() && std::fs::rename(&tmp, &p).is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("thinkbook-lite: failed to save settings to {}", p.display());
+    }
 }
 
 pub fn get(key: &str) -> Option<String> {
-    let mut g = CACHE.lock().unwrap();
-    let m = g.get_or_insert_with(load);
-    m.get(key).cloned()
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_loaded(&mut g).map.get(key).cloned()
 }
 
 pub fn set(key: &str, val: &str) {
-    let mut g = CACHE.lock().unwrap();
-    let m = g.get_or_insert_with(load);
-    m.insert(key.to_string(), val.to_string());
-    save(m);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = ensure_loaded(&mut g);
+    cache.map.insert(key.to_string(), val.to_string());
+    save(&cache.map);
+    cache.mtime = file_mtime();
 }
 
 pub fn get_bool(key: &str, default: bool) -> bool {

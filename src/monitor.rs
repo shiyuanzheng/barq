@@ -25,22 +25,37 @@ pub struct MonState {
     pub cpu: Vec<f32>,
     pub mem: Vec<f32>,
     pub rw: Vec<f32>,
-    pub act: Vec<f32>,
     pub net: Vec<f32>,
     pub gpu: Vec<f32>,
-    pub mem_used: u64,
-    pub mem_total: u64,
-    pub disk_ok: bool,
-    pub net_ok: bool,
-    pub gpu_ok: bool,
-    pub gpu_type: String,
-    pub freq_mhz: f32,
-    pub last_rx: f32,
-    pub last_tx: f32,
+    /// CPU temperature in °C (NAN when the sensor is off); drives the warn dot.
     pub temp_c: f32,
-    pub power_w: f32,
-    pub eff_mhz: f32,
     pub sensor_state: u8,
+    /// Preformatted monitor-card texts, refreshed by the sampler (1 Hz) so
+    /// the UI thread does no per-frame number formatting.
+    pub cards: MonCards,
+}
+
+/// Display strings for the five overview monitor cards.
+#[derive(Clone, Default)]
+pub struct MonCards {
+    pub cpu_big: String,
+    pub cpu_sub: String,
+    pub mem_big: String,
+    pub mem_sub: String,
+    pub mem_range: String,
+    pub disk_big: String,
+    pub disk_unit: String,
+    pub disk_range: String,
+    pub disk_sub: String,
+    pub net_big: String,
+    pub net_unit: String,
+    pub net_range: String,
+    pub net_sub: String,
+    pub gpu_big: String,
+    pub gpu_range: String,
+    pub gpu_sub: String,
+    pub disk_ymax: f32,
+    pub net_ymax: f32,
 }
 
 impl Default for MonState {
@@ -49,22 +64,11 @@ impl Default for MonState {
             cpu: Vec::new(),
             mem: Vec::new(),
             rw: Vec::new(),
-            act: Vec::new(),
             net: Vec::new(),
             gpu: Vec::new(),
-            mem_used: 0,
-            mem_total: 0,
-            disk_ok: false,
-            net_ok: false,
-            gpu_ok: false,
-            gpu_type: String::new(),
-            freq_mhz: f32::NAN,
-            last_rx: f32::NAN,
-            last_tx: f32::NAN,
             temp_c: f32::NAN,
-            power_w: f32::NAN,
-            eff_mhz: f32::NAN,
             sensor_state: 0,
+            cards: MonCards::default(),
         }
     }
 }
@@ -104,6 +108,11 @@ struct Monitor {
     pdh_ticks: u32,
     prev_if: HashMap<u32, (u32, u32)>,
     net_init: bool,
+    /// Cached GetIfTable size hint: skips the extra size-probe call per tick;
+    /// grown on demand when the table no longer fits.
+    if_buf_size: u32,
+    /// Scratch map swapped with prev_if each tick so both allocations persist.
+    scratch_if: HashMap<u32, (u32, u32)>,
 }
 
 impl Monitor {
@@ -143,6 +152,8 @@ impl Monitor {
             pdh_ticks: 0,
             prev_if: HashMap::new(),
             net_init: false,
+            if_buf_size: 0,
+            scratch_if: HashMap::new(),
         }
     }
 
@@ -253,18 +264,31 @@ impl Monitor {
         let mut rx = f32::NAN;
         let mut tx = f32::NAN;
         unsafe {
-            let mut size: u32 = 0;
-            GetIfTable(std::ptr::null_mut(), &mut size, 0);
-            if size > 0 {
-                self.net_buf.resize(size as usize, 0);
-                let tbl = self.net_buf.as_mut_ptr() as *mut MIB_IFTABLE;
-                if GetIfTable(tbl, &mut size, 0) == 0 {
+            if self.if_buf_size == 0 {
+                GetIfTable(std::ptr::null_mut(), &mut self.if_buf_size, 0);
+            }
+            if self.if_buf_size > 0 {
+                let mut size;
+                loop {
+                    self.net_buf.resize(self.if_buf_size as usize, 0);
+                    size = self.if_buf_size;
+                    let tbl = self.net_buf.as_mut_ptr() as *mut MIB_IFTABLE;
+                    let st = GetIfTable(tbl, &mut size, 0);
+                    if st == ERROR_INSUFFICIENT_BUFFER {
+                        // table grew (adapter plugged in): grow and retry once
+                        self.if_buf_size = size.max(self.if_buf_size + 4096);
+                        continue;
+                    }
+                    if st != 0 {
+                        break;
+                    }
+                    self.if_buf_size = size.max(4096);
                     let n = (*tbl).dwNumEntries as usize;
                     let rows = (*tbl).table.as_ptr();
                     let mut din_sum = 0u64;
                     let mut dout_sum = 0u64;
                     let mut any_known = false;
-                    let mut cur_map: HashMap<u32, (u32, u32)> = HashMap::new();
+                    self.scratch_if.clear();
                     for i in 0..n {
                         let row = rows.add(i);
                         if (*row).dwType == 24 {
@@ -278,15 +302,17 @@ impl Monitor {
                             dout_sum += (cur.1).wrapping_sub(pout) as u64;
                             any_known = true;
                         }
-                        cur_map.insert(idx, cur);
+                        self.scratch_if.insert(idx, cur);
                     }
-                    // rebuild map: entries for vanished interfaces drop out naturally
-                    self.prev_if = cur_map;
+                    // swap in the fresh map (vanished interfaces drop out);
+                    // both maps keep their allocations across ticks
+                    std::mem::swap(&mut self.prev_if, &mut self.scratch_if);
                     if any_known {
                         rx = din_sum as f32;
                         tx = dout_sum as f32;
                     }
                     self.net_init = true;
+                    break;
                 }
             }
         }
@@ -317,7 +343,7 @@ impl Monitor {
 
         // PawnIO sensor (phase 2): temperature / package power / effective freq
         if SENSOR_ON.load(Ordering::Relaxed) {
-            let mut g = SENSOR.lock().unwrap();
+            let mut g = SENSOR.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rt) = g.as_mut() {
                 match rt.sample() {
                     Ok((tc, pw, ef)) => {
@@ -346,7 +372,7 @@ impl Monitor {
                             eprintln!("[sensor] read failures exceeded limit, auto-disabled");
                             SENSOR_EVENTS
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(|e| e.into_inner())
                                 .push("\u{4f20}\u{611f}\u{5668}\u{8bfb}\u{53d6}\u{8fde}\u{7eed}\u{5931}\u{8d25}\u{ff0c}\u{5df2}\u{505c}\u{7528}".into());
                         }
                     }
@@ -366,41 +392,66 @@ impl Monitor {
     /// PdhGetFormattedCounterArrayW crashes natively inside pdh.dll on this
     /// machine (0xC0000005 at fixed offset, probe-verified for every call
     /// shape incl. canonical NULL-buffer sizing — see #106). Instances are
-    /// re-expanded every 10 ticks because they come and go with processes.
+    /// re-expanded every 45 ticks because they come and go with processes.
     fn gpu_max(&mut self) -> (f32, String) {
         if self.pdh_ticks >= self.gpu_expand_at {
-            self.gpu_expand_at = self.pdh_ticks + 10;
+            // Re-expansion costs 10-50ms with many instances; 45s keeps the
+            // process churn coverage without the every-10s spike.
+            self.gpu_expand_at = self.pdh_ticks + 45;
             let paths = expand_gpu_instances();
-            unsafe {
-                for (h, _) in &self.gpu_counters {
-                    PdhRemoveCounter(*h);
+            if !paths.is_empty() {
+                unsafe {
+                    for (h, _) in &self.gpu_counters {
+                        let rc = PdhRemoveCounter(*h);
+                        if rc != 0 {
+                            eprintln!("[monitor] PdhRemoveCounter failed: 0x{rc:08X}");
+                        }
+                    }
                 }
-            }
-            self.gpu_counters.clear();
-            for path in paths {
-                let ty = path
-                    .rsplit_once("engtype_")
-                    .map(|(_, rest)| rest.trim_end_matches(')').to_string())
-                    .unwrap_or_default();
-                let mut h = 0usize;
-                let rc = unsafe {
-                    PdhAddEnglishCounterW(self.query, wide(&path).as_ptr(), 0, &mut h)
-                };
-                if rc == 0 {
-                    self.gpu_counters.push((h, ty));
+                self.gpu_counters.clear();
+                for path in paths {
+                    let ty = path
+                        .rsplit_once("engtype_")
+                        .map(|(_, rest)| rest.trim_end_matches(')').to_string())
+                        .unwrap_or_default();
+                    let mut h = 0usize;
+                    let rc = unsafe {
+                        PdhAddEnglishCounterW(self.query, wide(&path).as_ptr(), 0, &mut h)
+                    };
+                    if rc == 0 {
+                        self.gpu_counters.push((h, ty));
+                    }
                 }
+                if !self.gpu_counters.is_empty() {
+                    self.gpu_ok = true;
+                    // newly added rate counters need one collection to prime
+                    return (f32::NAN, String::new());
+                }
+                // every add failed: fall through and read the (empty) set,
+                // retry expansion next tick
+                self.gpu_expand_at = self.pdh_ticks + 1;
+            } else if !self.gpu_counters.is_empty() {
+                // 0 instances right now: keep the existing counters, retry
+                // next tick (a transient enumeration gap must not blank the
+                // GPU card for a whole expansion period).
+                self.gpu_expand_at = self.pdh_ticks + 1;
+            } else {
+                self.gpu_expand_at = self.pdh_ticks + 5;
             }
             self.gpu_ok = !self.gpu_counters.is_empty();
-            // newly added rate counters need one collection to prime
-            return (f32::NAN, String::new());
         }
         if !self.gpu_ok {
             return (f32::NAN, String::new());
         }
-        let mut groups: HashMap<String, f64> = HashMap::new();
+        // Group by engine type without per-tick String clones / HashMap:
+        // engine types are few, a linear scan over a small Vec is cheaper.
+        let mut groups: Vec<(&str, f64)> = Vec::new();
         for (h, ty) in &self.gpu_counters {
             if let Some(v) = fmt_counter(*h) {
-                *groups.entry(ty.clone()).or_insert(0.0) += v;
+                match groups.iter_mut().find(|(t, _)| *t == ty.as_str()) {
+                    Some((_, sum)) => *sum += v,
+                    None => groups.push((ty.as_str(), v)),
+                }
             }
         }
         let mut best_v = 0.0f64;
@@ -408,7 +459,7 @@ impl Monitor {
         for (ty, v) in groups {
             if v > best_v {
                 best_v = v;
-                best_t = translate_engine(&ty);
+                best_t = translate_engine(ty);
             }
         }
         ((best_v as f32).clamp(0.0, 100.0), best_t)
@@ -418,21 +469,9 @@ impl Monitor {
             cpu: self.cpu.iter().copied().collect(),
             mem: self.mem.iter().copied().collect(),
             rw: self.rw.iter().copied().collect(),
-            act: self.act.iter().copied().collect(),
             net: self.net.iter().copied().collect(),
             gpu: self.gpu.iter().copied().collect(),
-            mem_used: self.mem_used,
-            mem_total: self.mem_total,
-            disk_ok: self.disk_ok,
-            net_ok: self.net_ok,
-            gpu_ok: self.gpu_ok,
-            gpu_type: self.gpu_type.clone(),
-            freq_mhz: self.freq_mhz,
-            last_rx: self.last_rx,
-            last_tx: self.last_tx,
             temp_c: self.temp_c,
-            power_w: self.power_w,
-            eff_mhz: self.eff_mhz,
             sensor_state: if SENSOR_ON.load(Ordering::Relaxed) {
                 1
             } else if SENSOR_ERR.load(Ordering::Relaxed) {
@@ -440,6 +479,158 @@ impl Monitor {
             } else {
                 0
             },
+            cards: self.cards(),
+        }
+    }
+
+    /// Preformat the monitor-card display strings once per sampler tick so
+    /// the UI thread does no per-frame number formatting.
+    fn cards(&self) -> MonCards {
+        const GB: f64 = 1_073_741_824.0;
+        let last = |v: &VecDeque<f32>| v.back().copied().unwrap_or(f32::NAN);
+        let avg = |v: &VecDeque<f32>| {
+            let s: f32 = v.iter().filter(|x| x.is_finite()).sum();
+            let n = v.iter().filter(|x| x.is_finite()).count();
+            if n == 0 { f32::NAN } else { s / n as f32 }
+        };
+        let rate_split = |bps: f32| -> (String, &'static str) {
+            let b = bps as f64;
+            if !b.is_finite() || b < 0.0 {
+                ("\u{2026}".to_string(), "")
+            } else if b < 1_048_576.0 {
+                (format!("{:.0}", b / 1024.0), "KB/s")
+            } else if b < GB {
+                (format!("{:.1}", b / 1_048_576.0), "MB/s")
+            } else {
+                (format!("{:.2}", b / GB), "GB/s")
+            }
+        };
+        let rate_str = |bps: f32| -> String {
+            let b = bps as f64;
+            if b < 1_048_576.0 {
+                format!("{:.0} KB/s", b / 1024.0)
+            } else if b < GB {
+                format!("{:.1} MB/s", b / 1_048_576.0)
+            } else {
+                format!("{:.2} GB/s", b / GB)
+            }
+        };
+        let rate_short = |bps: f32| -> String {
+            let b = bps as f64;
+            if !b.is_finite() || b < 0.0 {
+                "\u{2026}".to_string()
+            } else if b >= GB {
+                format!("{:.1}G", b / GB)
+            } else if b >= 1_048_576.0 {
+                format!("{:.1}M", b / 1_048_576.0)
+            } else if b >= 1024.0 {
+                format!("{:.0}K", b / 1024.0)
+            } else {
+                format!("{:.0}", b)
+            }
+        };
+        let adaptive_ymax = |series: &VecDeque<f32>, floor: f32| -> f32 {
+            let max = series.iter().filter(|v| v.is_finite()).fold(0.0f32, |a, b| a.max(*b));
+            if !(max > 0.0) {
+                return floor;
+            }
+            let mut mag = floor;
+            while max > mag * 10.0 {
+                mag *= 10.0;
+            }
+            for m in [1.0f32, 2.0, 5.0, 10.0] {
+                if max <= mag * m {
+                    return mag * m;
+                }
+            }
+            mag * 10.0
+        };
+        let unavailable = "\u{4e0d}\u{53ef}\u{7528}"; // 不可用
+        let ellipsis = "\u{2026}";
+
+        let cpu_last = last(&self.cpu);
+        let cpu_big = if cpu_last.is_finite() { format!("{:.0}", cpu_last) } else { ellipsis.to_string() };
+        let cpu_sub = if SENSOR_ON.load(Ordering::Relaxed) {
+            let g = if self.eff_mhz.is_finite() { format!("{:.1}", self.eff_mhz / 1000.0) } else { "\u{2013}".to_string() };
+            let tc = if self.temp_c.is_finite() { format!("{:.0}", self.temp_c) } else { "\u{2013}".to_string() };
+            let pw = if self.power_w.is_finite() { format!("{:.0}", self.power_w) } else { "\u{2013}".to_string() };
+            format!("{}GHz\u{b7}{}\u{2103}\u{b7}{}W", g, tc, pw)
+        } else {
+            let a = avg(&self.cpu);
+            let mut s = if a.is_finite() { format!("\u{5747}\u{503c} {:.0}%", a) } else { "\u{5747}\u{503c} \u{2026}".to_string() };
+            if self.freq_mhz.is_finite() {
+                s.push_str(&format!(" \u{b7} {:.1} GHz", self.freq_mhz / 1000.0));
+            }
+            s
+        };
+
+        let (mem_big, mem_sub, mem_range) = if self.mem_total > 0 {
+            (
+                format!("{:.1}/{:.1}", self.mem_used as f64 / GB, self.mem_total as f64 / GB),
+                format!("\u{5360}\u{7528} {:.0}%", self.mem_used as f64 / self.mem_total as f64 * 100.0),
+                format!("{:.1} GB", self.mem_total as f64 / GB),
+            )
+        } else {
+            (ellipsis.to_string(), String::new(), ellipsis.to_string())
+        };
+
+        let disk_ymax = adaptive_ymax(&self.rw, 1_048_576.0);
+        let (disk_big, disk_unit) = rate_split(last(&self.rw));
+        let act = last(&self.act);
+        let disk_range = if !self.disk_ok { unavailable.to_string() } else { rate_str(disk_ymax) };
+        let disk_sub = if !self.disk_ok {
+            unavailable.to_string()
+        } else if act.is_finite() {
+            format!("\u{6d3b}\u{52a8} {:.0}%", act)
+        } else {
+            ellipsis.to_string()
+        };
+
+        let net_ymax = adaptive_ymax(&self.net, 1024.0);
+        let (net_big, net_unit) = rate_split(last(&self.net));
+        let net_range = if !self.net_ok { unavailable.to_string() } else { rate_str(net_ymax) };
+        let net_sub = if !self.net_ok {
+            unavailable.to_string()
+        } else if self.last_rx.is_finite() && self.last_tx.is_finite() {
+            format!("\u{6536} {} \u{b7} \u{53d1} {}", rate_short(self.last_rx), rate_short(self.last_tx))
+        } else {
+            ellipsis.to_string()
+        };
+
+        let gpu_last = last(&self.gpu);
+        let gpu_big = if self.gpu_ok && gpu_last.is_finite() { format!("{:.0}", gpu_last) } else { ellipsis.to_string() };
+        let gpu_range = if self.gpu_ok { "100%".to_string() } else { unavailable.to_string() };
+        let gpu_sub = if !self.gpu_ok {
+            unavailable.to_string()
+        } else if gpu_last.is_finite() {
+            if self.gpu_type.is_empty() {
+                "\u{5360}\u{7528}\u{6700}\u{9ad8}\u{ff1a}\u{2013}".to_string()
+            } else {
+                format!("\u{5360}\u{7528}\u{6700}\u{9ad8}\u{ff1a}{}", self.gpu_type)
+            }
+        } else {
+            ellipsis.to_string()
+        };
+
+        MonCards {
+            cpu_big,
+            cpu_sub,
+            mem_big,
+            mem_sub,
+            mem_range,
+            disk_big,
+            disk_unit: disk_unit.to_string(),
+            disk_range,
+            disk_sub,
+            net_big,
+            net_unit: net_unit.to_string(),
+            net_range,
+            net_sub,
+            gpu_big,
+            gpu_range,
+            gpu_sub,
+            disk_ymax,
+            net_ymax,
         }
     }
 }
@@ -448,13 +639,13 @@ static MON: Mutex<Option<Monitor>> = Mutex::new(None);
 
 /// One hardware sample; called once per 1s tick by the sampler thread.
 pub fn sample() {
-    let mut g = MON.lock().unwrap();
+    let mut g = MON.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(Monitor::new).tick();
 }
 
 /// Point-in-time view for the UI thread (clone per frame, ~KBs).
 pub fn snapshot() -> MonState {
-    MON.lock().unwrap().as_ref().map(|m| m.view()).unwrap_or_default()
+    MON.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.view()).unwrap_or_default()
 }
 
 fn fmt_counter(h: usize) -> Option<f64> {
@@ -510,6 +701,7 @@ struct PDH_FMT_COUNTERVALUE {
 
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 #[repr(C)]
 struct MIB_IFROW {
@@ -602,7 +794,7 @@ pub fn driver_available() -> bool {
 
 /// Drained by the UI thread to surface sensor auto-disable notices as toasts.
 pub fn take_sensor_event() -> Option<String> {
-    SENSOR_EVENTS.lock().unwrap().pop()
+    SENSOR_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).pop()
 }
 
 fn module_cache_path() -> std::path::PathBuf {
@@ -679,18 +871,13 @@ pub fn sensor_start() -> Result<String, String> {
     }
     let module = loaded
         .map_err(|e| format!("\u{6a21}\u{5757}\u{52a0}\u{8f7d}\u{5931}\u{8d25}: {e}"))?;
-    let mut g = SENSOR.lock().unwrap();
+    let mut g = SENSOR.lock().unwrap_or_else(|e| e.into_inner());
     eprintln!("[sensor] hash ok + module load ok");
     let rt = SensorRuntime::new(module).map_err(|e| format!("\u{4f20}\u{611f}\u{5668}\u{521d}\u{59cb}\u{5316}\u{5931}\u{8d25}: {e}"))?;
     eprintln!("[sensor] runtime ready: tjmax={} energy_unit={:?}", rt.tjmax, rt.energy_unit);
     *g = Some(rt);
     SENSOR_ON.store(true, Ordering::Relaxed);
     Ok("\u{6e29}\u{5ea6}/\u{529f}\u{8017}\u{4f20}\u{611f}\u{5668}\u{5df2}\u{542f}\u{7528}".into())
-}
-
-/// Disable (cached module bytes stay on disk; the loaded module is kept).
-pub fn sensor_stop() {
-    SENSOR_ON.store(false, Ordering::Relaxed);
 }
 
 type HANDLE = *mut c_void;

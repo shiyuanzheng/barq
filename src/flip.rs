@@ -28,6 +28,9 @@ pub fn read() -> Result<bool, String> {
     let n = unsafe { GetFirmwareEnvironmentVariableExW(wide(VAR).as_ptr(), wide(GUID).as_ptr(), buf.as_mut_ptr(), 4, &mut attrs) };
     unsafe { CloseHandle(token); }
     if n == 0 { return Err(format!("读取 UEFI 变量 FBSWIF 失败 err={}", last_err())); }
+    // 本机实测 FBSWIF 为 4 字节、首字节是启用标志；长度不符说明固件布局变了，
+    // 不能再按首字节解读，直接报错避免误读。
+    if n != 4 { return Err(format!("FBSWIF 长度异常: {n} 字节（预期 4）")); }
     Ok(buf[0] != 0)
 }
 

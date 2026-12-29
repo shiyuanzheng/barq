@@ -1,6 +1,6 @@
 //! egui UI: grouped sidebar + overview cards + 10 feature pages, 2s hardware
 //! sampler thread, toasts instead of MessageBoxW. Win32 tray lives in tray.rs.
-use crate::{clean, energy, ffi, flip, its, media, net, saver, settings, tray};
+use crate::{clean, energy, flip, its, media, net, saver, settings, tray};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,7 +19,6 @@ pub struct Tokens {
     pub text2: Color32,
     pub muted: Color32,
     pub accent: Color32,
-    pub accent_hover: Color32,
     pub accent_soft: Color32,
     pub track: Color32,
     pub ok: Color32,
@@ -42,7 +41,6 @@ const LIGHT: Tokens = Tokens {
     text2: Color32::from_rgb(0x5A, 0x66, 0x72),
     muted: Color32::from_rgb(0x8B, 0x95, 0xA1),
     accent: Color32::from_rgb(0x25, 0x63, 0xEB),
-    accent_hover: Color32::from_rgb(0x1D, 0x4E, 0xD8),
     accent_soft: Color32::from_rgb(0xEA, 0xF0, 0xFE),
     track: Color32::from_rgb(0xCB, 0xD3, 0xDD),
     ok: Color32::from_rgb(0x2E, 0x9E, 0x45),
@@ -65,7 +63,6 @@ const DARK: Tokens = Tokens {
     text2: Color32::from_rgb(0xA8, 0xAF, 0xBA),
     muted: Color32::from_rgb(0x7C, 0x84, 0x92),
     accent: Color32::from_rgb(0x5B, 0x9B, 0xFF),
-    accent_hover: Color32::from_rgb(0x74, 0xA9, 0xFF),
     accent_soft: Color32::from_rgb(0x22, 0x30, 0x44),
     track: Color32::from_rgb(0x3A, 0x41, 0x4B),
     ok: Color32::from_rgb(0x3F, 0xB9, 0x50),
@@ -79,6 +76,19 @@ const DARK: Tokens = Tokens {
 };
 
 static THEME_DARK: AtomicBool = AtomicBool::new(true);
+
+/// Window visibility for the sampler: false while hidden to the tray or
+/// minimized. The tray wake path (show_main) requests a repaint, and winit
+/// delivers events on restore, so update() always runs to set this back.
+static VISIBLE: AtomicBool = AtomicBool::new(true);
+/// Wakes the sampler immediately when the window becomes visible again
+/// (notified under the mutex so no wakeup is lost against wait_timeout).
+static VIS_WAKE: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+
+fn notify_visible() {
+    let _g = VIS_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    VIS_WAKE.1.notify_one();
+}
 
 fn t() -> &'static Tokens {
     if THEME_DARK.load(Ordering::Relaxed) { &DARK } else { &LIGHT }
@@ -99,6 +109,7 @@ struct Snapshot {
     dolby_avail: bool,
     dolby_on: bool,
     dolby_profile: String,
+    dolby_profiles: Vec<String>,
     vsr_avail: bool,
     denoise_on: bool,
     flip: Option<bool>,
@@ -114,14 +125,22 @@ fn dolby_avail_cached() -> bool {
     *V.get_or_init(media::dolby_available)
 }
 
-fn collect(read_flip: bool) -> Snapshot {
-    let e = energy::Energy::open().ok();
-    let usb = e.as_ref().and_then(|en| en.usb_mode().ok()).unwrap_or("?").to_string();
-    let charge = e.as_ref().and_then(|en| en.charge_mode().ok()).unwrap_or("?").to_string();
+fn collect(read_flip: bool, drv: &mut Option<energy::Energy>) -> Snapshot {
+    // Keep the EnergyDrv handle open across ticks instead of CreateFile every
+    // 2s; drop it on read failure so the next collect reopens.
+    if drv.is_none() {
+        *drv = energy::Energy::open().ok();
+    }
+    let usb = drv.as_ref().and_then(|en| en.usb_mode().ok());
+    let charge = drv.as_ref().and_then(|en| en.charge_mode().ok());
+    if usb.is_none() || charge.is_none() {
+        *drv = None;
+    }
+    let dolby_avail = dolby_avail_cached();
     Snapshot {
         perf: its::read_mode(),
-        usb,
-        charge,
+        usb: usb.unwrap_or("?").to_string(),
+        charge: charge.unwrap_or("?").to_string(),
         battery: saver::battery_percent(),
         on_battery: saver::on_battery(),
         saver_on: settings::get_bool("saver_on", false),
@@ -129,9 +148,10 @@ fn collect(read_flip: bool) -> Snapshot {
         plan: String::new(),
         net_monitor: net::monitor_on(),
         repair_count: net::repair_count(),
-        dolby_avail: dolby_avail_cached(),
+        dolby_avail,
         dolby_on: media::dolby_enabled(),
         dolby_profile: media::dolby_profile(),
+        dolby_profiles: if dolby_avail { media::dolby_profiles() } else { Vec::new() },
         vsr_avail: vsr_cached(),
         denoise_on: media::denoise_enabled(),
         flip: if read_flip { flip::read().ok() } else { None },
@@ -139,26 +159,59 @@ fn collect(read_flip: bool) -> Snapshot {
     }
 }
 
-fn spawn_sampler(ctx: egui::Context, snap: Arc<Mutex<Snapshot>>) {
+/// Sampler-thread-owned EnergyDrv handle. The raw HANDLE is only ever used
+/// and dropped on the sampler thread (opened here or handed over once from
+/// App::new before the thread starts), so moving it across threads is sound.
+struct DrvHandle(energy::Energy);
+unsafe impl Send for DrvHandle {}
+
+fn spawn_sampler(ctx: egui::Context, snap: Arc<Mutex<Snapshot>>, drv: Option<energy::Energy>) {
+    let mut drv = drv.map(DrvHandle);
     std::thread::spawn(move || {
         let mut tick = 0u64;
+        let mut was_visible = true;
         loop {
-            crate::monitor::sample();
-            if tick % 2 == 0 {
-                let read_flip = tick == 0 || tray::PAGE.load(Ordering::Relaxed) == FLIP;
-                let mut s = collect(read_flip);
-                if !read_flip {
-                    s.flip = snap.lock().unwrap().flip.clone();
+            let visible = VISIBLE.load(Ordering::Relaxed);
+            if !visible {
+                // Hidden to tray / minimized: no collect, no repaint; keep the
+                // history alive at a slow 20s cadence (idle power savings).
+                // A visibility notification wakes us immediately for a fresh
+                // collect when the window is shown again.
+                was_visible = false;
+                let (lock, cv) = &VIS_WAKE;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !VISIBLE.load(Ordering::Relaxed) {
+                    let (g2, timeout) = cv.wait_timeout(g, Duration::from_secs(20))
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = g2;
+                    if timeout.timed_out() && !VISIBLE.load(Ordering::Relaxed) {
+                        crate::monitor::sample();
+                    }
                 }
-                if tick % 10 == 0 {
+                continue;
+            }
+            crate::monitor::sample();
+            let fresh = !was_visible;
+            was_visible = true;
+            if fresh || tick % 2 == 0 {
+                let read_flip = fresh || tick == 0 || tray::PAGE.load(Ordering::Relaxed) == FLIP;
+                let mut inner = drv.take().map(|d| d.0);
+                let mut s = collect(read_flip, &mut inner);
+                drv = inner.map(DrvHandle);
+                if !read_flip {
+                    s.flip = snap.lock().unwrap_or_else(|e| e.into_inner()).flip;
+                }
+                // powercfg subprocess is expensive: refresh the plan at most
+                // once per minute (and right after the window is shown).
+                if fresh || tick % 60 == 0 {
                     s.plan = saver::current_plan();
                 } else {
-                    s.plan = snap.lock().unwrap().plan.clone();
+                    s.plan = snap.lock().unwrap_or_else(|e| e.into_inner()).plan.clone();
                 }
                 s.mon = crate::monitor::snapshot();
-                *snap.lock().unwrap() = s;
+                *snap.lock().unwrap_or_else(|e| e.into_inner()) = s;
             } else {
-                snap.lock().unwrap().mon = crate::monitor::snapshot();
+                snap.lock().unwrap_or_else(|e| e.into_inner()).mon = crate::monitor::snapshot();
             }
             ctx.request_repaint();
             tick += 1;
@@ -188,16 +241,23 @@ fn toast(slow: &mut Slow, msg: impl Into<String>, err: bool) {
     slow.toasts.push(Toast { msg: msg.into(), err, at: Instant::now() });
 }
 
-fn bg<F: FnOnce(&mut Slow) + Send + 'static>(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>, f: F) {
-    let ctx = ctx.clone();
-    let slow = slow.clone();
-    std::thread::spawn(move || {
-        {
-            let mut g = slow.lock().unwrap();
-            f(&mut g);
-        }
-        ctx.request_repaint();
-    });
+/// Atomically claim the global busy slot: rejects the action when another
+/// write operation is still in flight (no interleaved IOCTL/service sequences).
+fn claim_busy(slow: &Arc<Mutex<Slow>>, msg: &str) -> bool {
+    let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
+    if g.busy.is_some() {
+        return false;
+    }
+    g.busy = Some(msg.into());
+    true
+}
+
+fn release_busy(slow: &Arc<Mutex<Slow>>) {
+    slow.lock().unwrap_or_else(|e| e.into_inner()).busy = None;
+}
+
+fn is_busy(slow: &Arc<Mutex<Slow>>) -> bool {
+    slow.lock().unwrap_or_else(|e| e.into_inner()).busy.is_some()
 }
 
 // ---------- labels ----------
@@ -288,29 +348,28 @@ fn page_sub(snap: &Snapshot, p: usize) -> String {
 }
 
 fn is_admin() -> bool {
-    unsafe { ffi::IsUserAnAdmin() != 0 }
+    // Admin status is fixed for the process lifetime (token never changes).
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(crate::is_admin)
 }
 
-fn elevate() -> ! {
-    let exe = std::env::current_exe().unwrap();
-    unsafe {
-        ffi::ShellExecuteW(
-            std::ptr::null_mut(),
-            ffi::wide("runas").as_ptr(),
-            ffi::wide(&exe.to_string_lossy()).as_ptr(),
-            ffi::wide("tray").as_ptr(),
-            std::ptr::null(),
-            1,
-        );
+/// GUI elevation: relaunch as admin with "tray". On failure (UAC declined,
+/// missing exe path) surface a toast instead of silently exiting.
+fn elevate(slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
+    match crate::elevate(&["tray".to_string()]) {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            toast(&mut slow.lock().unwrap_or_else(|e| e.into_inner()), format!("提权失败：{e}"), true);
+            ctx.request_repaint();
+        }
     }
-    std::process::exit(0);
 }
 
 fn need_admin(slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) -> bool {
     if is_admin() {
         return true;
     }
-    let mut g = slow.lock().unwrap();
+    let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
     toast(&mut g, "需要管理员权限，请先提权", true);
     drop(g);
     ctx.request_repaint();
@@ -319,7 +378,6 @@ fn need_admin(slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) -> bool {
 
 // ---------- app ----------
 struct App {
-    ctx: egui::Context,
     snap: Arc<Mutex<Snapshot>>,
     slow: Arc<Mutex<Slow>>,
 }
@@ -371,8 +429,9 @@ impl App {
         }
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
-        let snap = Arc::new(Mutex::new(collect(true)));
-        spawn_sampler(cc.egui_ctx.clone(), snap.clone());
+        let mut drv = None;
+        let snap = Arc::new(Mutex::new(collect(true, &mut drv)));
+        spawn_sampler(cc.egui_ctx.clone(), snap.clone(), drv);
         tray::spawn(cc.egui_ctx.clone());
         let slow = Arc::new(Mutex::new(Slow::default()));
         // Temporary test hook (#114): TBLITE_AUTO_SENSOR=1 skips the modal and
@@ -381,27 +440,34 @@ impl App {
             eprintln!("[sensor] TBLITE_AUTO_SENSOR=1: auto-enabling sensor");
             sensor_enable_flow(&cc.egui_ctx, &slow);
         }
-        App { ctx: cc.egui_ctx.clone(), snap, slow }
+        App { snap, slow }
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        setup_style(ctx);
+        // Any pass means the window is shown (tray wake / winit restore both
+        // repaint); minimized windows keep the sampler in slow mode.
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let was_visible = VISIBLE.swap(!minimized, Ordering::Relaxed);
+        if !was_visible && !minimized {
+            notify_visible();
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
+            VISIBLE.store(false, Ordering::Relaxed);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
 
         let page = tray::PAGE.load(Ordering::Relaxed);
-        let snap = self.snap.lock().unwrap().clone();
+        let snap = self.snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let slow = self.slow.clone();
-        sidebar(ctx, &snap, page);
+        sidebar(ctx, page, &slow);
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(t().bg).inner_margin(egui::Margin::same(20)))
+            .frame(egui::Frame::new().fill(t().bg).inner_margin(egui::Margin::same(20)))
             .show(ctx, |ui| {
                 egui::TopBottomPanel::bottom("footer")
-                    .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(0, 6)))
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 6)))
                     .show_inside(ui, |ui| {
                         ui.separator();
                         ui.label(
@@ -426,9 +492,8 @@ impl eframe::App for App {
             });
         while let Some(ev) = crate::monitor::take_sensor_event() {
             eprintln!("[sensor] event: {ev}");
-            if let Ok(mut g) = self.slow.lock() {
-                toast(&mut g, ev, true);
-            }
+            let mut g = self.slow.lock().unwrap_or_else(|e| e.into_inner());
+            toast(&mut g, ev, true);
         }
         draw_toasts(ctx, &self.slow);
         draw_sensor_modal(ctx, &self.slow);
@@ -472,18 +537,18 @@ fn setup_style(ctx: &egui::Context) {
     v.extreme_bg_color = t().bg;
     v.faint_bg_color = t().accent_soft;
     v.widgets.noninteractive.bg_fill = t().surface;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t().text2);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t().border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t().text2);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, t().border);
     v.widgets.inactive.bg_fill = t().surface;
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, t().text);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, t().border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t().text);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, t().border);
     v.widgets.hovered.bg_fill = t().hover;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, t().border);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, t().text);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, t().border);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, t().text);
     v.widgets.active.bg_fill = t().accent_soft;
-    v.widgets.active.fg_stroke = Stroke::new(1.0, t().accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, t().accent);
     v.selection.bg_fill = t().accent;
-    v.selection.stroke = Stroke::new(1.0, t().surface);
+    v.selection.stroke = Stroke::new(1.0_f32, t().surface);
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.text_styles = [
@@ -523,14 +588,14 @@ fn nav_row(ui: &mut egui::Ui, label: &str, selected: bool, id: usize) -> bool {
     resp.clicked()
 }
 
-fn sidebar(ctx: &egui::Context, snap: &Snapshot, page: usize) {
+fn sidebar(ctx: &egui::Context, page: usize, slow: &Arc<Mutex<Slow>>) {
     egui::SidePanel::left("sidebar")
         .exact_width(240.0)
         .resizable(false)
-        .frame(egui::Frame::none().fill(t().sidebar).inner_margin(egui::Margin::same(12)))
+        .frame(egui::Frame::new().fill(t().sidebar).inner_margin(egui::Margin::same(12)))
         .show(ctx, |ui| {
             egui::TopBottomPanel::bottom("side_admin")
-                .frame(egui::Frame::none().inner_margin(egui::Margin::same(0)))
+                .frame(egui::Frame::new().inner_margin(egui::Margin::same(0)))
                 .show_inside(ui, |ui| {
                     ui.separator();
                     ui.add_space(4.0);
@@ -544,7 +609,7 @@ fn sidebar(ctx: &egui::Context, snap: &Snapshot, page: usize) {
                             );
                         } else {
                             if btn(ui, ELEVATE_LABEL, false, true).clicked() {
-                                elevate();
+                                elevate(slow, ctx);
                             }
                         }
                     });
@@ -591,7 +656,7 @@ fn btn(ui: &mut egui::Ui, label: &str, primary: bool, enabled: bool) -> egui::Re
     let b = egui::Button::new(text)
         .min_size(Vec2::new(0.0, 36.0))
         .fill(if primary { t().accent } else { t().surface })
-        .stroke(Stroke::new(1.0, if primary { t().accent } else { t().border }))
+        .stroke(Stroke::new(1.0_f32, if primary { t().accent } else { t().border }))
         .corner_radius(egui::CornerRadius::same(8));
     ui.add_enabled(enabled, b)
 }
@@ -603,7 +668,7 @@ fn pill(ui: &mut egui::Ui, label: &str, selected: bool, enabled: bool) -> egui::
     let b = egui::Button::new(text)
         .min_size(Vec2::new(0.0, 36.0))
         .fill(if selected { t().accent_soft } else { t().surface })
-        .stroke(Stroke::new(1.0, if selected { t().accent } else { t().border }))
+        .stroke(Stroke::new(1.0_f32, if selected { t().accent } else { t().border }))
         .corner_radius(egui::CornerRadius::same(8));
     ui.add_enabled(enabled, b)
 }
@@ -653,7 +718,7 @@ fn divider(ui: &mut egui::Ui) {
 }
 
 fn busy_row(ui: &mut egui::Ui, slow: &Arc<Mutex<Slow>>) {
-    let b = slow.lock().unwrap().busy.clone();
+    let b = slow.lock().unwrap_or_else(|e| e.into_inner()).busy.clone();
     if let Some(msg) = b {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(16.0));
@@ -670,18 +735,18 @@ fn status_icon(ui: &mut egui::Ui, ok: bool) {
         p.circle_filled(c, 8.0, t().ok);
         p.line_segment(
             [pos2(c.x - 4.0, c.y), pos2(c.x - 1.0, c.y + 3.0)],
-            Stroke::new(2.0, t().surface),
+            Stroke::new(2.0_f32, t().surface),
         );
         p.line_segment(
             [pos2(c.x - 1.0, c.y + 3.0), pos2(c.x + 4.0, c.y - 3.0)],
-            Stroke::new(2.0, t().surface),
+            Stroke::new(2.0_f32, t().surface),
         );
     } else {
         p.circle_filled(c, 8.0, t().surface);
-        p.circle_stroke(c, 8.0, Stroke::new(1.5, t().err));
+        p.circle_stroke(c, 8.0, Stroke::new(1.5_f32, t().err));
         p.line_segment(
             [pos2(c.x, c.y - 4.0), pos2(c.x, c.y + 2.0)],
-            Stroke::new(2.0, t().err),
+            Stroke::new(2.0_f32, t().err),
         );
         p.circle_filled(pos2(c.x, c.y + 6.0), 1.5, t().err);
     }
@@ -691,13 +756,13 @@ fn pos2(x: f32, y: f32) -> Pos2 {
     Pos2::new(x, y)
 }
 
-fn status_card(ui: &mut egui::Ui, label: &str, value: &str, dot: Color32, salt: &str) -> bool {
+fn status_card(ui: &mut egui::Ui, label: &str, value: &str, dot: Color32, target: usize) -> bool {
     let w = (ui.available_width() - 32.0) / 3.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 96.0), Sense::hover());
-    let resp = ui.interact(rect, egui::Id::new(salt), Sense::click());
+    let resp = ui.interact(rect, egui::Id::new(("ov", target)), Sense::click());
     let p = ui.painter();
     p.rect_filled(rect, 12, if resp.hovered() { t().hover } else { t().surface });
-    p.rect_stroke(rect, 12.0, Stroke::new(1.0, t().border), egui::StrokeKind::Inside);
+    p.rect_stroke(rect, 12.0, Stroke::new(1.0_f32, t().border), egui::StrokeKind::Inside);
     p.text(
         rect.left_top() + Vec2::new(16.0, 14.0),
         Align2::LEFT_TOP,
@@ -775,7 +840,7 @@ fn page_overview(ui: &mut egui::Ui, snap: &Snapshot) {
     for row in cards.chunks(3) {
         ui.horizontal(|ui| {
             for (label, value, dot, target) in row {
-                if status_card(ui, label, value, *dot, &format!("ov{target}")) {
+                if status_card(ui, label, value, *dot, *target) {
                     tray::PAGE.store(*target, Ordering::Relaxed);
                 }
             }
@@ -796,17 +861,17 @@ fn page_perf(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: &
     ];
     for (m, name, desc) in opts {
         ui.horizontal(|ui| {
-            if pill(ui, name, snap.perf == m, true).clicked() && need_admin(slow, ctx) {
-                let mut g = slow.lock().unwrap();
-                g.busy = Some("正在切换性能模式…".into());
-                drop(g);
+            if pill(ui, name, snap.perf == m, !is_busy(slow)).clicked()
+                && need_admin(slow, ctx)
+                && claim_busy(slow, "正在切换性能模式…")
+            {
                 let m = m.to_string();
                 let c2 = ctx.clone();
                 let s2 = slow.clone();
                 std::thread::spawn(move || {
                     let e = energy::Energy::open().ok();
                     let r = its::set_mode(&m, e.as_ref());
-                    let mut g = s2.lock().unwrap();
+                    let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
                     g.busy = None;
                     if let Err(err) = r {
                         toast(&mut g, format!("切换失败：{err}"), true);
@@ -824,18 +889,22 @@ fn page_perf(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: &
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         for (m, label) in [("off", "关闭"), ("sleep", "睡眠时供电"), ("always", "始终供电")] {
-            if pill(ui, label, snap.usb == m, true).clicked() && need_admin(slow, ctx) {
+            if pill(ui, label, snap.usb == m, !is_busy(slow)).clicked()
+                && need_admin(slow, ctx)
+                && claim_busy(slow, "正在设置 USB 供电…")
+            {
                 let m = m.to_string();
                 let c2 = ctx.clone();
                 let s2 = slow.clone();
                 std::thread::spawn(move || {
                     let r = energy::Energy::open().and_then(|en| en.set_usb_mode(&m));
+                    let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                    g.busy = None;
                     if let Err(e) = r {
-                        let mut g = s2.lock().unwrap();
                         toast(&mut g, format!("USB 设置失败：{e}"), true);
-                        drop(g);
-                        c2.request_repaint();
                     }
+                    drop(g);
+                    c2.request_repaint();
                 });
             }
         }
@@ -845,24 +914,29 @@ fn page_perf(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: &
 }
 
 fn page_saver(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    let sw = header(ui, snap, SAVER, Some((snap.saver_on, true)));
+    let sw = header(ui, snap, SAVER, Some((snap.saver_on, !is_busy(slow))));
     if let Some(r) = sw {
-        if r.clicked() {
+        if r.clicked() && claim_busy(slow, "正在切换智能续航…") {
             let on = !snap.saver_on;
-            settings::set_bool("saver_on", on);
             let s2 = slow.clone();
             let c2 = ctx.clone();
             std::thread::spawn(move || {
-                let mut g = s2.lock().unwrap();
+                // Persist only after the action succeeded: a failed powercfg
+                // must not leave the UI claiming a state that never applied.
                 if on {
                     let mode = settings::get("saver_mode").unwrap_or_else(|| "balanced".into());
-                    if let Err(e) = saver::apply(&mode) {
-                        toast(&mut g, e, true);
+                    match saver::apply(&mode) {
+                        Ok(()) => settings::set_bool("saver_on", true),
+                        Err(e) => {
+                            let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                            toast(&mut g, e, true);
+                        }
                     }
                 } else {
                     saver::restore();
+                    settings::set_bool("saver_on", false);
                 }
-                drop(g);
+                release_busy(&s2);
                 c2.request_repaint();
             });
         }
@@ -883,16 +957,21 @@ fn page_saver(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: 
         ("extreme", "极致续航", "拔除电源时生效，最大化续航，可能带来卡顿"),
     ] {
         ui.horizontal(|ui| {
-            if radio(ui, label, snap.saver_mode == mode, snap.saver_on).clicked() {
-                settings::set("saver_mode", mode);
+            if radio(ui, label, snap.saver_mode == mode, snap.saver_on && !is_busy(slow)).clicked()
+                && claim_busy(slow, "正在切换续航模式…")
+            {
                 let s2 = slow.clone();
                 let c2 = ctx.clone();
                 std::thread::spawn(move || {
-                    let mut g = s2.lock().unwrap();
-                    if let Err(e) = saver::apply(mode) {
-                        toast(&mut g, e, true);
+                    // settings only after apply succeeded (no phantom state)
+                    match saver::apply(mode) {
+                        Ok(()) => settings::set("saver_mode", mode),
+                        Err(e) => {
+                            let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                            toast(&mut g, e, true);
+                        }
                     }
-                    drop(g);
+                    release_busy(&s2);
                     c2.request_repaint();
                 });
             }
@@ -943,18 +1022,11 @@ fn page_netrepair(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, c
         if btn(ui, "立即诊断网络", true, true).clicked() {
             start_diag(ctx, slow);
         }
-        if btn(ui, "深度修复（重置）", false, true).clicked() && need_admin(slow, ctx) {
-            let c2 = ctx.clone();
-            let s2 = slow.clone();
-            std::thread::spawn(move || {
-                let r = net::repair();
-                let all_ok = r.iter().all(|(_, ok)| *ok);
-                let s: Vec<String> = r.iter().map(|(n, ok)| format!("{n}: {}", if *ok { "OK" } else { "失败" })).collect();
-                let mut g = s2.lock().unwrap();
-                toast(&mut g, format!("{}\n建议重启电脑", s.join("\n")), !all_ok);
-                drop(g);
-                c2.request_repaint();
-            });
+        if btn(ui, "深度修复（重置）", false, !is_busy(slow)).clicked()
+            && need_admin(slow, ctx)
+            && claim_busy(slow, "正在深度修复…")
+        {
+            start_deep_repair(ctx, slow);
         }
     });
     ui.add_space(8.0);
@@ -965,9 +1037,27 @@ fn page_netrepair(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, c
     );
 }
 
+/// Shared "deep repair" background job (netrepair + netdiag buttons).
+/// Caller must have claimed the busy slot.
+fn start_deep_repair(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
+    let c2 = ctx.clone();
+    let s2 = slow.clone();
+    std::thread::spawn(move || {
+        let r = net::repair();
+        let all_ok = r.iter().all(|(_, ok)| *ok);
+        let s: Vec<String> = r.iter().map(|(n, ok)| format!("{n}: {}", if *ok { "OK" } else { "失败" })).collect();
+        let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+        g.busy = None;
+        toast(&mut g, format!("{}\n建议重启电脑", s.join("\n")), !all_ok);
+        drop(g);
+        c2.request_repaint();
+    });
+    ctx.request_repaint();
+}
+
 fn start_diag(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
     {
-        let mut g = slow.lock().unwrap();
+        let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
         if g.diag_running {
             return;
         }
@@ -978,7 +1068,7 @@ fn start_diag(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = net::diag();
-        let mut g = s2.lock().unwrap();
+        let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
         g.diag = Some(r);
         g.diag_running = false;
         drop(g);
@@ -987,11 +1077,13 @@ fn start_diag(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
     ctx.request_repaint();
 }
 
-fn page_netdiag(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    header(ui, snap, NETDIAG, None);
+fn page_netdiag(ui: &mut egui::Ui, _snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
+    header(ui, _snap, NETDIAG, None);
     ui.label(egui::RichText::new("检测网络连接状态，发现网络问题并尝试修复").color(t().text2));
     divider(ui);
-    let g = slow.lock().unwrap().clone();
+    // Borrow the slow state under the lock: the diag rows can be sizeable and
+    // this runs every frame; bg threads only hold the lock briefly.
+    let g = slow.lock().unwrap_or_else(|e| e.into_inner());
     if g.diag_running {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(16.0));
@@ -1018,21 +1110,11 @@ fn page_netdiag(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx
                 if btn(ui, "重新诊断", false, true).clicked() {
                     start_diag(ctx, slow);
                 }
-                if btn(ui, "一键修复", true, true).clicked() && need_admin(slow, ctx) {
-                    let c2 = ctx.clone();
-                    let s2 = slow.clone();
-                    std::thread::spawn(move || {
-                        let r = net::repair();
-                        let all_ok = r.iter().all(|(_, ok)| *ok);
-                        let s: Vec<String> = r
-                            .iter()
-                            .map(|(n, ok)| format!("{n}: {}", if *ok { "OK" } else { "失败" }))
-                            .collect();
-                        let mut g = s2.lock().unwrap();
-                        toast(&mut g, format!("{}\n建议重启电脑", s.join("\n")), !all_ok);
-                        drop(g);
-                        c2.request_repaint();
-                    });
+                if btn(ui, "一键修复", true, g.busy.is_none()).clicked()
+                    && need_admin(slow, ctx)
+                    && claim_busy(slow, "正在深度修复…")
+                {
+                    start_deep_repair(ctx, slow);
                 }
                 if let Some(s) = &g.speed {
                     ui.label(egui::RichText::new(s).text_style(egui::TextStyle::Monospace).color(t().accent));
@@ -1042,7 +1124,7 @@ fn page_netdiag(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx
             if btn(ui, if g.speed_running { "测速中…" } else { "网络测速" }, false, !g.speed_running)
                 .clicked()
             {
-                let mut gg = slow.lock().unwrap();
+                let mut gg = slow.lock().unwrap_or_else(|e| e.into_inner());
                 gg.speed_running = true;
                 gg.speed = Some("测速中…".into());
                 drop(gg);
@@ -1050,7 +1132,7 @@ fn page_netdiag(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx
                 let s2 = slow.clone();
                 std::thread::spawn(move || {
                     let r = net::speedtest("https://speed.cloudflare.com/__down?bytes=10000000");
-                    let mut g = s2.lock().unwrap();
+                    let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
                     g.speed = Some(match r {
                         Ok(m) => format!("下载速度：{m:.1} Mbps"),
                         Err(e) => format!("测速失败：{e}"),
@@ -1071,23 +1153,28 @@ fn page_charge(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx:
     divider(ui);
     ui.add_space(8.0);
     for (m, label) in [("conservation", "养护模式"), ("normal", "常规模式"), ("rapid", "智能快充")] {
-        if pill(ui, label, snap.charge == m, true).clicked() && need_admin(slow, ctx) {
+        if pill(ui, label, snap.charge == m, !is_busy(slow)).clicked()
+            && need_admin(slow, ctx)
+            && claim_busy(slow, "正在设置充电模式…")
+        {
             let m = m.to_string();
             let c2 = ctx.clone();
             let s2 = slow.clone();
             std::thread::spawn(move || {
                 let r = energy::Energy::open().and_then(|en| en.set_charge_mode(&m));
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                g.busy = None;
                 if let Err(e) = r {
-                    let mut g = s2.lock().unwrap();
                     toast(&mut g, format!("充电设置失败：{e}"), true);
-                    drop(g);
-                    c2.request_repaint();
                 }
+                drop(g);
+                c2.request_repaint();
             });
         }
         ui.add_space(8.0);
     }
     ui.add_space(12.0);
+    busy_row(ui, slow);
     let desc = match snap.charge.as_str() {
         "conservation" => "电量维持在 55%-60%，适合长期插电使用，可延长电池寿命",
         "normal" => "充至 100%，适合外出前使用",
@@ -1098,20 +1185,21 @@ fn page_charge(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx:
 }
 
 fn page_flip(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    let sw = header(ui, snap, FLIP, Some((snap.flip.unwrap_or(false), snap.flip.is_some())));
+    let sw = header(ui, snap, FLIP, Some((snap.flip.unwrap_or(false), snap.flip.is_some() && !is_busy(slow))));
     if let Some(r) = sw {
-        if r.clicked() && need_admin(slow, ctx) {
+        if r.clicked() && need_admin(slow, ctx) && claim_busy(slow, "正在设置开盖开机…") {
             let target = !snap.flip.unwrap_or(false);
             let c2 = ctx.clone();
             let s2 = slow.clone();
             std::thread::spawn(move || {
                 let r = flip::set(target);
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                g.busy = None;
                 if let Err(e) = r {
-                    let mut g = s2.lock().unwrap();
                     toast(&mut g, format!("设置失败：{e}"), true);
-                    drop(g);
-                    c2.request_repaint();
                 }
+                drop(g);
+                c2.request_repaint();
             });
         }
     }
@@ -1134,20 +1222,21 @@ fn page_flip(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: &
 }
 
 fn page_dolby(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    let sw = header(ui, snap, DOLBY, Some((snap.dolby_on, snap.dolby_avail)));
+    let sw = header(ui, snap, DOLBY, Some((snap.dolby_on, snap.dolby_avail && !is_busy(slow))));
     if let Some(r) = sw {
-        if r.clicked() && need_admin(slow, ctx) {
+        if r.clicked() && need_admin(slow, ctx) && claim_busy(slow, "正在切换杜比音效…") {
             let on = !snap.dolby_on;
             let c2 = ctx.clone();
             let s2 = slow.clone();
             std::thread::spawn(move || {
                 let r = media::dolby_set(on);
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                g.busy = None;
                 if let Err(e) = r {
-                    let mut g = s2.lock().unwrap();
                     toast(&mut g, e, true);
-                    drop(g);
-                    c2.request_repaint();
                 }
+                drop(g);
+                c2.request_repaint();
             });
         }
     }
@@ -1158,24 +1247,25 @@ fn page_dolby(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: 
     if !snap.dolby_avail {
         ui.label(egui::RichText::new("本机未检测到 Dolby DAX 组件").color(t().text2));
     } else {
-        for k in media::dolby_profiles() {
-            if radio(ui, profile_cn(&k), snap.dolby_profile == k, snap.dolby_on).clicked()
+        // profile list comes from the sampler snapshot (disk read every 2s,
+        // not every frame)
+        for k in &snap.dolby_profiles {
+            if radio(ui, profile_cn(k), snap.dolby_profile == *k, snap.dolby_on && !is_busy(slow)).clicked()
                 && need_admin(slow, ctx)
+                && claim_busy(slow, "正在切换杜比模式…")
             {
+                let k = k.clone();
                 let c2 = ctx.clone();
                 let s2 = slow.clone();
                 std::thread::spawn(move || {
                     let r = media::dolby_set_profile(&k);
+                    let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                    g.busy = None;
                     match r {
-                        Ok(()) => {
-                            let mut g = s2.lock().unwrap();
-                            toast(&mut g, "杜比模式已切换", false);
-                        }
-                        Err(e) => {
-                            let mut g = s2.lock().unwrap();
-                            toast(&mut g, e, true);
-                        }
+                        Ok(()) => toast(&mut g, "杜比模式已切换", false),
+                        Err(e) => toast(&mut g, e, true),
                     }
+                    drop(g);
                     c2.request_repaint();
                 });
             }
@@ -1217,20 +1307,21 @@ fn page_vsr(ui: &mut egui::Ui, snap: &Snapshot, _slow: &Arc<Mutex<Slow>>, _ctx: 
 }
 
 fn page_denoise(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    let sw = header(ui, snap, DENOISE, Some((snap.denoise_on, true)));
+    let sw = header(ui, snap, DENOISE, Some((snap.denoise_on, !is_busy(slow))));
     if let Some(r) = sw {
-        if r.clicked() && need_admin(slow, ctx) {
+        if r.clicked() && need_admin(slow, ctx) && claim_busy(slow, "正在切换扬声器降噪…") {
             let on = !snap.denoise_on;
             let c2 = ctx.clone();
             let s2 = slow.clone();
             std::thread::spawn(move || {
                 let r = media::denoise_set(on);
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                g.busy = None;
                 if let Err(e) = r {
-                    let mut g = s2.lock().unwrap();
                     toast(&mut g, e, true);
-                    drop(g);
-                    c2.request_repaint();
                 }
+                drop(g);
+                c2.request_repaint();
             });
         }
     }
@@ -1255,17 +1346,13 @@ fn page_clean(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: 
     header(ui, snap, CLEAN, None);
     ui.label(egui::RichText::new("安全清理用户与系统临时文件（跳过 1 天内与占用中的文件）").color(t().text2));
     divider(ui);
-    let busy = slow.lock().unwrap().busy.clone();
-    if btn(ui, "立即清理", true, busy.is_none()).clicked() && need_admin(slow, ctx) {
-        {
-            let mut g = slow.lock().unwrap();
-            g.busy = Some("正在清理…".into());
-        }
+    let busy = is_busy(slow);
+    if btn(ui, "立即清理", true, !busy).clicked() && need_admin(slow, ctx) && claim_busy(slow, "正在清理…") {
         let c2 = ctx.clone();
         let s2 = slow.clone();
         std::thread::spawn(move || {
             let (f, c) = clean::run(1);
-            let mut g = s2.lock().unwrap();
+            let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
             g.busy = None;
             toast(&mut g, format!("清理完成：删除 {c} 项，释放 {:.1} MB", f as f64 / 1_048_576.0), false);
             drop(g);
@@ -1274,7 +1361,7 @@ fn page_clean(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: 
         ctx.request_repaint();
     }
     ui.add_space(12.0);
-    if busy.is_some() {
+    if busy {
         busy_row(ui, slow);
     } else {
         ui.label(
@@ -1288,7 +1375,7 @@ fn page_clean(ui: &mut egui::Ui, snap: &Snapshot, slow: &Arc<Mutex<Slow>>, ctx: 
 // ---------- toasts ----------
 fn draw_toasts(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
     let list: Vec<Toast> = {
-        let mut g = slow.lock().unwrap();
+        let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         g.toasts.retain(|t| {
             now.duration_since(t.at) < if t.err { Duration::from_secs(6) } else { Duration::from_secs(4) }
@@ -1303,7 +1390,7 @@ fn draw_toasts(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             for toast in list {
-                egui::Frame::none()
+                egui::Frame::new()
                     .fill(if toast.err { t().err } else { t().text })
                     .corner_radius(egui::CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(12))
@@ -1321,85 +1408,28 @@ fn draw_toasts(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
 }
 
 // ---------- Argus-style monitor cards (Brief v3) ----------
-
-const GB: f64 = 1_073_741_824.0;
+// All number formatting is precomputed by the sampler (MonState.cards);
+// the UI thread only paints.
 
 fn monitor_row(ui: &mut egui::Ui, snap: &Snapshot) {
     let m = &snap.mon;
+    let c = &m.cards;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
         let w = (ui.available_width() - 48.0) / 5.0;
         // CPU (phase 2: sensor-aware)
-        let cpu_last = m.cpu.last().copied().unwrap_or(f32::NAN);
-        let cpu_avg = avg_finite(&m.cpu);
-        let cpu_big = if cpu_last.is_finite() { format!("{:.0}", cpu_last) } else { "\u{2026}".to_string() };
         let sensor_on = m.sensor_state == 1;
         let cpu_dot = if sensor_on && m.temp_c >= 85.0 { t().warn } else { t().mon_cpu };
-        let cpu_entry: String;
-        let cpu_sub: String;
-        if sensor_on {
-            cpu_entry = String::new();
-            let g = if m.eff_mhz.is_finite() { format!("{:.1}", m.eff_mhz / 1000.0) } else { "\u{2013}".to_string() };
-            let tc = if m.temp_c.is_finite() { format!("{:.0}", m.temp_c) } else { "\u{2013}".to_string() };
-            let pw = if m.power_w.is_finite() { format!("{:.0}", m.power_w) } else { "\u{2013}".to_string() };
-            cpu_sub = format!("{}GHz\u{b7}{}\u{2103}\u{b7}{}W", g, tc, pw);
-        } else {
-            let mut s = if cpu_avg.is_finite() { format!("\u{5747}\u{503c} {:.0}%", cpu_avg) } else { "\u{5747}\u{503c} \u{2026}".to_string() };
-            if m.freq_mhz.is_finite() {
-                s.push_str(&format!(" \u{b7} {:.1} GHz", m.freq_mhz / 1000.0));
-            }
-            cpu_sub = s;
-            cpu_entry = "\u{6e29}\u{5ea6}/\u{529f}\u{8017}\u{672a}\u{542f}\u{7528} \u{b7} \u{542f}\u{7528}\u{4f20}\u{611f}\u{5668}".to_string();
-        }
-        monitor_card(ui, w, "CPU", cpu_dot, "100%", &cpu_big, "%", &cpu_sub, &m.cpu, 100.0, &cpu_entry);
+        let cpu_entry = if sensor_on { "" } else { "\u{6e29}\u{5ea6}/\u{529f}\u{8017}\u{672a}\u{542f}\u{7528} \u{b7} \u{542f}\u{7528}\u{4f20}\u{611f}\u{5668}" };
+        monitor_card(ui, w, "CPU", cpu_dot, "100%", &c.cpu_big, "%", &c.cpu_sub, &m.cpu, 100.0, cpu_entry);
         // memory
-        let (mem_big, mem_sub, mem_range) = if m.mem_total > 0 {
-            (
-                format!("{:.1}/{:.1}", m.mem_used as f64 / GB, m.mem_total as f64 / GB),
-                format!("\u{5360}\u{7528} {:.0}%", m.mem_used as f64 / m.mem_total as f64 * 100.0),
-                format!("{:.1} GB", m.mem_total as f64 / GB),
-            )
-        } else {
-            ("\u{2026}".to_string(), String::new(), "\u{2026}".to_string())
-        };
-        monitor_card(ui, w, "\u{5185}\u{5b58}", t().mon_mem, &mem_range, &mem_big, "", &mem_sub, &m.mem, 100.0, "");
+        monitor_card(ui, w, "\u{5185}\u{5b58}", t().mon_mem, &c.mem_range, &c.mem_big, "", &c.mem_sub, &m.mem, 100.0, "");
         // disk
-        let ymax = adaptive_ymax(&m.rw, 1_048_576.0);
-        let (disk_big, disk_unit) = rate_split(m.rw.last().copied().unwrap_or(f32::NAN));
-        let act = m.act.last().copied().unwrap_or(f32::NAN);
-        let disk_range = if !m.disk_ok { "\u{4e0d}\u{53ef}\u{7528}".to_string() } else { rate_str(ymax) };
-        let disk_sub = if !m.disk_ok {
-            "\u{4e0d}\u{53ef}\u{7528}".to_string()
-        } else if act.is_finite() {
-            format!("\u{6d3b}\u{52a8} {:.0}%", act)
-        } else {
-            "\u{2026}".to_string()
-        };
-        monitor_card(ui, w, "\u{78c1}\u{76d8}", t().mon_disk, &disk_range, &disk_big, &disk_unit, &disk_sub, &m.rw, ymax, "");
+        monitor_card(ui, w, "\u{78c1}\u{76d8}", t().mon_disk, &c.disk_range, &c.disk_big, &c.disk_unit, &c.disk_sub, &m.rw, c.disk_ymax, "");
         // network
-        let net_ymax = adaptive_ymax(&m.net, 1024.0);
-        let (net_big, net_unit) = rate_split(m.net.last().copied().unwrap_or(f32::NAN));
-        let net_range = if !m.net_ok { "\u{4e0d}\u{53ef}\u{7528}".to_string() } else { rate_str(net_ymax) };
-        let net_sub = if !m.net_ok {
-            "\u{4e0d}\u{53ef}\u{7528}".to_string()
-        } else if m.last_rx.is_finite() && m.last_tx.is_finite() {
-            format!("\u{6536} {} \u{b7} \u{53d1} {}", rate_short(m.last_rx), rate_short(m.last_tx))
-        } else {
-            "\u{2026}".to_string()
-        };
-        monitor_card(ui, w, "\u{7f51}\u{7edc}", t().ok, &net_range, &net_big, &net_unit, &net_sub, &m.net, net_ymax, "");
+        monitor_card(ui, w, "\u{7f51}\u{7edc}", t().ok, &c.net_range, &c.net_big, &c.net_unit, &c.net_sub, &m.net, c.net_ymax, "");
         // gpu
-        let gpu_last = m.gpu.last().copied().unwrap_or(f32::NAN);
-        let gpu_big = if m.gpu_ok && gpu_last.is_finite() { format!("{:.0}", gpu_last) } else { "\u{2026}".to_string() };
-        let gpu_range = if m.gpu_ok { "100%".to_string() } else { "\u{4e0d}\u{53ef}\u{7528}".to_string() };
-        let gpu_sub = if !m.gpu_ok {
-            "\u{4e0d}\u{53ef}\u{7528}".to_string()
-        } else if gpu_last.is_finite() {
-            if m.gpu_type.is_empty() { "\u{5360}\u{7528}\u{6700}\u{9ad8}\u{ff1a}\u{2013}".to_string() } else { format!("\u{5360}\u{7528}\u{6700}\u{9ad8}\u{ff1a}{}", m.gpu_type) }
-        } else {
-            "\u{2026}".to_string()
-        };
-        monitor_card(ui, w, "GPU", t().mon_gpu, &gpu_range, &gpu_big, "%", &gpu_sub, &m.gpu, 100.0, "");
+        monitor_card(ui, w, "GPU", t().mon_gpu, &c.gpu_range, &c.gpu_big, "%", &c.gpu_sub, &m.gpu, 100.0, "");
     });
 }
 fn monitor_card(ui: &mut egui::Ui, w: f32, label: &str, dot: Color32, range: &str, big: &str, unit: &str, sub: &str, series: &[f32], ymax: f32, entry: &str) {
@@ -1407,7 +1437,7 @@ fn monitor_card(ui: &mut egui::Ui, w: f32, label: &str, dot: Color32, range: &st
     let p = ui.painter();
     let hovered = ui.rect_contains_pointer(rect);
     p.rect_filled(rect, 12, if hovered { t().hover } else { t().surface });
-    p.rect_stroke(rect, 12.0, Stroke::new(1.0, t().border), egui::StrokeKind::Inside);
+    p.rect_stroke(rect, 12.0, Stroke::new(1.0_f32, t().border), egui::StrokeKind::Inside);
     let small = egui::TextStyle::Small.resolve(ui.style());
     let row_y = rect.top() + 22.0;
     p.circle_filled(Pos2::new(rect.left() + 20.0, row_y), 4.0, dot);
@@ -1417,7 +1447,8 @@ fn monitor_card(ui: &mut egui::Ui, w: f32, label: &str, dot: Color32, range: &st
     let big_font = FontId::new(18.0, egui::FontFamily::Monospace);
     p.text(Pos2::new(rect.left() + 16.0, big_y), Align2::LEFT_CENTER, big, big_font.clone(), t().text);
     if !unit.is_empty() {
-        let big_w = ui.ctx().fonts(|f| f.layout_no_wrap(big.to_string(), big_font.clone(), t().text)).size().x;
+        let galley = ui.ctx().fonts(|f| f.layout_delayed_color(big.to_string(), big_font.clone(), f32::INFINITY));
+        let big_w = galley.size().x;
         p.text(Pos2::new(rect.left() + 16.0 + big_w + 6.0, big_y), Align2::LEFT_CENTER, unit, small.clone(), t().text2);
     }
     p.text(Pos2::new(rect.left() + 16.0, rect.top() + 70.0), Align2::LEFT_CENTER, sub, small, t().text2);
@@ -1473,48 +1504,9 @@ fn flush_run(p: &egui::Painter, run: &[Pos2], base: f32, color: Color32) {
         mesh.indices.extend_from_slice(&[a, a + 2, a + 1, a + 1, a + 2, a + 3]);
     }
     p.add(egui::Shape::Mesh(mesh.into()));
-    p.add(egui::Shape::line(run.to_vec(), Stroke::new(2.0, color)));
+    p.add(egui::Shape::line(run.to_vec(), Stroke::new(2.0_f32, color)));
 }
 
-fn rate_split(bps: f32) -> (String, String) {
-    let b = bps as f64;
-    if !b.is_finite() || b < 0.0 { return ("\u{2026}".to_string(), String::new()); }
-    if b < 1_048_576.0 {
-        (format!("{:.0}", b / 1024.0), "KB/s".to_string())
-    } else if b < GB {
-        (format!("{:.1}", b / 1_048_576.0), "MB/s".to_string())
-    } else {
-        (format!("{:.2}", b / GB), "GB/s".to_string())
-    }
-}
-
-fn rate_str(bps: f32) -> String {
-    let b = bps as f64;
-    if b < 1_048_576.0 {
-        format!("{:.0} KB/s", b / 1024.0)
-    } else if b < GB {
-        format!("{:.1} MB/s", b / 1_048_576.0)
-    } else {
-        format!("{:.2} GB/s", b / GB)
-    }
-}
-
-fn adaptive_ymax(series: &[f32], floor: f32) -> f32 {
-    let max = series.iter().filter(|v| v.is_finite()).fold(0.0f32, |a, b| a.max(*b));
-    if !(max > 0.0) { return floor; }
-    let mut mag = floor;
-    while max > mag * 10.0 { mag *= 10.0; }
-    for m in [1.0f32, 2.0, 5.0, 10.0] {
-        if max <= mag * m { return mag * m; }
-    }
-    mag * 10.0
-}
-
-fn avg_finite(v: &[f32]) -> f32 {
-    let s: f32 = v.iter().filter(|x| x.is_finite()).sum();
-    let n = v.iter().filter(|x| x.is_finite()).count();
-    if n == 0 { f32::NAN } else { s / n as f32 }
-}
 const ADMIN_NOTE: &str = "\u{7ba1}\u{7406}\u{5458}\u{6a21}\u{5f0f} \u{b7} \u{5168}\u{90e8}\u{529f}\u{80fd}\u{53ef}\u{7528}";
 const ELEVATE_LABEL: &str = "\u{63d0}\u{6743}";
 
@@ -1526,7 +1518,7 @@ fn theme_toggle(ui: &mut egui::Ui, ctx: &egui::Context) {
         p.rect_filled(rect, 6, t().hover);
     }
     let c = rect.center();
-    let stroke = Stroke::new(1.6, t().text2);
+    let stroke = Stroke::new(1.6_f32, t().text2);
     if dark {
         // sun: click to switch to light
         p.circle_filled(c, 5.0, t().text2);
@@ -1544,23 +1536,12 @@ fn theme_toggle(ui: &mut egui::Ui, ctx: &egui::Context) {
         let nd = !dark;
         THEME_DARK.store(nd, Ordering::Relaxed);
         settings::set("theme", if nd { "dark" } else { "light" });
+        // style is set once at startup and here on theme switch — never per frame
+        setup_style(ctx);
         ctx.request_repaint();
     }
 }
 
-fn rate_short(bps: f32) -> String {
-    let b = bps as f64;
-    if !b.is_finite() || b < 0.0 { return "\u{2026}".to_string(); }
-    if b >= GB {
-        format!("{:.1}G", b / GB)
-    } else if b >= 1_048_576.0 {
-        format!("{:.1}M", b / 1_048_576.0)
-    } else if b >= 1024.0 {
-        format!("{:.0}K", b / 1024.0)
-    } else {
-        format!("{:.0}", b)
-    }
-}
 // ---------- PawnIO sensor entry (Brief v4 phase 2) ----------
 
 static SENSOR_MODAL: AtomicBool = AtomicBool::new(false);
@@ -1578,7 +1559,8 @@ fn sensor_enable_flow(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
             Ok(msg) => eprintln!("[sensor] enable ok: {msg}"),
             Err(e) => eprintln!("[sensor] enable failed: {e}"),
         }
-        if let Ok(mut g) = slow.lock() {
+        {
+            let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
             match r {
                 Ok(msg) => toast(&mut g, msg, false),
                 Err(e) => toast(&mut g, format!("\u{542f}\u{7528}\u{5931}\u{8d25}\u{ff1a}{e}"), true),
@@ -1610,7 +1592,7 @@ fn draw_sensor_modal(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(t().surface)
-                .stroke(Stroke::new(1.0, t().border))
+                .stroke(Stroke::new(1.0_f32, t().border))
                 .corner_radius(12u8)
                 .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {

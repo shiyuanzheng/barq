@@ -13,12 +13,23 @@ mod ui;
 
 use ffi::*;
 
-fn is_admin() -> bool { unsafe { IsUserAnAdmin() != 0 } }
+/// Admin status of this process (shared by CLI and GUI; fixed for the
+/// process lifetime).
+pub(crate) fn is_admin() -> bool { unsafe { IsUserAnAdmin() != 0 } }
 
-fn elevate(args: &[String]) -> ! {
-    let exe = std::env::current_exe().unwrap();
-    let params = args.join(" ");
-    unsafe {
+/// Relaunch the current exe elevated with the given args. Returns Err on
+/// failure (UAC declined, exe path unavailable) instead of exiting silently:
+/// the CLI prints and exits 1, the GUI shows a toast and keeps running.
+pub(crate) fn elevate(args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
+    // Quote each argument so values containing spaces survive ShellExecute's
+    // single parameter string; escape embedded quotes for CommandLineToArgvW.
+    let params = args
+        .iter()
+        .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rc = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             wide("runas").as_ptr(),
@@ -26,15 +37,27 @@ fn elevate(args: &[String]) -> ! {
             wide(&params).as_ptr(),
             std::ptr::null(),
             1,
-        );
+        )
+    } as isize;
+    if rc <= 32 {
+        // <=32 is a ShellExecute error code (5 = access denied / UAC declined)
+        return Err(format!("提权启动失败 (ShellExecute={rc})，可能已取消 UAC 授权"));
     }
-    std::process::exit(0);
+    Ok(())
 }
 
-fn need_admin(args: &[String]) {
+/// CLI gate: auto-elevate and exit. The GUI tray deliberately stays manual
+/// (ui.rs shows a toast + elevation button instead of auto-restarting).
+pub(crate) fn need_admin(args: &[String]) {
     if !is_admin() {
         eprintln!("[需要管理员权限，正在提权…]");
-        elevate(args);
+        match elevate(args) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
     }
 }
 

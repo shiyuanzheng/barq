@@ -10,7 +10,8 @@ fn reg_dword(sub: &str, name: &str) -> Option<u32> {
         let mut ty: u32 = 0; let mut data: u32 = 0; let mut size: u32 = 4;
         let r = RegQueryValueExW(key, wide(name).as_ptr(), std::ptr::null_mut(), &mut ty, &mut data as *mut u32 as *mut u8, &mut size);
         RegCloseKey(key);
-        if r == 0 { Some(data) } else { None }
+        // 只有 ty==REG_DWORD(4) 且 size==4 才采信；值被写成其他类型/长度时不能误读。
+        if r == 0 && ty == 4 && size == 4 { Some(data) } else { None }
     }
 }
 

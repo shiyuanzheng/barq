@@ -82,8 +82,14 @@ impl Energy {
             "always" => &[0x0A, 0x13],
             _ => return Err(format!("未知 USB 模式: {mode}")),
         };
-        for c in cmds { let _ = self.call(IOCTL_ENERGY_SETTINGS, *c); }
-        Ok(())
+        // every IOCTL checked, then read back to confirm — same pattern as
+        // set_charge_mode (#9-2)
+        for c in cmds { self.call(IOCTL_ENERGY_SETTINGS, *c)?; }
+        for _ in 0..10 {
+            if self.usb_mode()? == mode { return Ok(()); }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Err("USB 模式写入后未确认".into())
     }
 }
 

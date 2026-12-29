@@ -1,4 +1,4 @@
-#![allow(non_snake_case, non_camel_case_types, dead_code)]
+#![allow(non_snake_case, non_camel_case_types)]
 //! Minimal Win32 FFI (zero external crates).
 use std::ffi::c_void;
 
@@ -36,6 +36,35 @@ pub const SC_MANAGER_CONNECT: u32 = 1;
 pub const SERVICE_QUERY_STATUS: u32 = 4;
 pub const SERVICE_USER_DEFINED_CONTROL: u32 = 0x0100;
 
+// ---- ICMP & routing (net.rs in-process ping and default-route lookup) ----
+#[repr(C)]
+pub struct ICMP_ECHO_REPLY {
+    pub Address: u32,
+    pub Status: u32,
+    pub RoundTripTime: u32,
+    pub DataSize: u16,
+    pub Reserved: u16,
+    pub Data: *mut c_void,
+    pub Options: *mut c_void,
+}
+#[repr(C)]
+pub struct MIB_IPFORWARDROW {
+    pub dwDestAddr: u32,
+    pub dwMask: u32,
+    pub dwForwardPolicy: u32,
+    pub dwNextHop: u32,
+    pub dwIfIndex: u32,
+    pub dwType: u32,
+    pub dwProto: u32,
+    pub dwAge: u32,
+    pub dwNextHopAS: u32,
+    pub dwMetric1: u32,
+    pub dwMetric2: u32,
+    pub dwMetric3: u32,
+    pub dwMetric4: u32,
+    pub dwMetric5: u32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disp: u32, flags: u32, template: HANDLE) -> HANDLE;
@@ -44,7 +73,16 @@ extern "system" {
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetFirmwareEnvironmentVariableExW(name: *const u16, guid: *const u16, buf: *mut u8, size: u32, attrs: *mut u32) -> u32;
     pub fn SetFirmwareEnvironmentVariableExW(name: *const u16, guid: *const u16, buf: *const u8, size: u32, attrs: u32) -> i32;
+    pub fn GetTickCount64() -> u64;
     pub fn GetLastError() -> u32;
+}
+
+#[link(name = "iphlpapi")]
+extern "system" {
+    pub fn IcmpCreateFile() -> HANDLE;
+    pub fn IcmpCloseHandle(handle: HANDLE) -> i32;
+    pub fn IcmpSendEcho(handle: HANDLE, dest: u32, data: *const c_void, size: u16, opts: *mut c_void, reply: *mut c_void, reply_size: u32, timeout: u32) -> u32;
+    pub fn GetBestRoute(dest: u32, source: u32, route: *mut MIB_IPFORWARDROW) -> u32;
 }
 
 #[link(name = "advapi32")]
@@ -58,6 +96,8 @@ extern "system" {
     pub fn AdjustTokenPrivileges(token: HANDLE, disable_all: i32, new: *mut TOKEN_PRIVILEGES, buflen: u32, prev: *mut c_void, retlen: *mut u32) -> i32;
     pub fn RegOpenKeyExW(key: HANDLE, sub: *const u16, opts: u32, sam: u32, out: *mut HANDLE) -> i32;
     pub fn RegQueryValueExW(key: HANDLE, name: *const u16, reserved: *mut u32, ty: *mut u32, data: *mut u8, size: *mut u32) -> i32;
+    pub fn RegSetValueExW(key: HANDLE, name: *const u16, reserved: u32, ty: u32, data: *const u8, size: u32) -> i32;
+    pub fn RegEnumKeyExW(key: HANDLE, index: u32, name: *mut u16, len: *mut u32, reserved: *mut u32, class: *mut u16, class_len: *mut u32, last_write: *mut c_void) -> i32;
     pub fn RegCloseKey(key: HANDLE) -> i32;
 }
 
@@ -69,6 +109,8 @@ extern "system" {
 
 pub const HKEY_LOCAL_MACHINE: HANDLE = 0x8000_0002isize as HANDLE;
 pub const KEY_READ: u32 = 0x20019;
+pub const KEY_SET_VALUE: u32 = 0x0002;
+pub const REG_DWORD: u32 = 4;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

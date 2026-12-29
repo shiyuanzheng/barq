@@ -5,15 +5,31 @@ use std::process::Command;
 fn svc_ctl(name: &str, start: bool) -> bool {
     use std::os::windows::process::CommandExt;
     let action = if start { "start" } else { "stop" };
-    let out = Command::new("sc").args([action, name]).creation_flags(0x0800_0000).output();
-    match out {
-        // sc returns 1056 (already running) / 1062 (not started) — treat as success
-        Ok(o) => o.status.success() || {
-            let s = String::from_utf8_lossy(&o.stdout);
-            s.contains("1056") || s.contains("1062") || s.contains("RUNNING") && start
-        },
-        Err(_) => false,
+    // 1051 = service cannot accept control messages right now (stop still
+    // pending) — retry instead of failing outright (#9-1)
+    for _ in 0..5 {
+        let out = Command::new("sc").args([action, name]).creation_flags(0x0800_0000).output();
+        match out {
+            // sc returns 1056 (already running) / 1062 (not started) — treat as success
+            Ok(o) => {
+                let s = String::from_utf8_lossy(&o.stdout);
+                if o.status.success()
+                    || s.contains("1056")
+                    || s.contains("1062")
+                    || s.contains("RUNNING") && start
+                {
+                    return true;
+                }
+                if s.contains("1051") {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    continue;
+                }
+                return false;
+            }
+            Err(_) => return false,
+        }
     }
+    false
 }
 
 // ---- Dolby ----
@@ -194,8 +210,9 @@ pub fn open_dolby_access() {
 fn intel_class_key() -> Option<String> {
     use std::os::windows::process::CommandExt;
     let base = r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    for i in 0..8 {
-        let sub = format!("{base}\\{i:04}");
+    // scan 0000..000F: adapters at index >= 0008 were missed before (#9-20)
+    for i in 0u32..0x10 {
+        let sub = format!("{base}\\{i:04x}");
         let out = Command::new("reg").args(["query", &sub, "/v", "DriverDesc"]).creation_flags(0x0800_0000).output();
         if let Ok(o) = out {
             let s = String::from_utf8_lossy(&o.stdout);
@@ -220,35 +237,85 @@ pub fn open_intel_graphics() {
 }
 
 /// Restart Audiosrv so endpoint FX properties are re-read (used by denoise).
-fn restart_audio() {
-    svc_ctl("Audiosrv", false);
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    svc_ctl("Audiosrv", true);
+/// Waits until the service is really stopped before starting (no fixed sleep)
+/// and verifies RUNNING — every step's failure propagates (#9-1).
+fn restart_audio() -> Result<(), String> {
+    if !svc_ctl("Audiosrv", false) {
+        return Err("停止音频服务失败，请稍后重试".into());
+    }
+    if !svc_wait("Audiosrv", "stopped", 8000) {
+        return Err("停止音频服务超时，请稍后重试".into());
+    }
+    if !svc_ctl("Audiosrv", true) {
+        return Err("启动音频服务失败，请手动启动 Windows Audio 服务".into());
+    }
+    if !svc_wait("Audiosrv", "running", 8000) {
+        return Err("音频服务未能恢复运行，请检查服务状态".into());
+    }
+    Ok(())
 }
 
 // ---- Speaker voice isolation (approximation via Windows audio enhancements off) ----
 
 pub fn denoise_enabled() -> bool { crate::settings::get_bool("spk_denoise", false) }
 
+/// Registry value on each endpoint's FxProperties key: DisableEnhancements.
+const FX_DISABLE_VALUE: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
+
+/// Write the per-endpoint "disable audio enhancements" DWORD through the
+/// registry API. Replaces the PowerShell script whose
+/// $ErrorActionPreference='SilentlyContinue' swallowed every endpoint failure
+/// and always exited 0 — failures are now collected and reported (#9-10).
+fn fx_disable_write(on: bool) -> Result<(), String> {
+    use crate::ffi::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegSetValueExW, HANDLE, HKEY_LOCAL_MACHINE,
+        KEY_READ, KEY_SET_VALUE, REG_DWORD, wide,
+    };
+    const RENDER: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render";
+    let data = (if on { 1u32 } else { 0u32 }).to_ne_bytes();
+    unsafe {
+        let mut root: HANDLE = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(RENDER).as_ptr(), 0, KEY_READ, &mut root) != 0 {
+            return Err("无法打开音频端点注册表项（需管理员权限）".into());
+        }
+        let mut failed: Vec<String> = Vec::new();
+        let mut idx = 0u32;
+        loop {
+            let mut name = [0u16; 100];
+            let mut len = name.len() as u32;
+            let rc = RegEnumKeyExW(root, idx, name.as_mut_ptr(), &mut len,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            if rc != 0 { break; } // 259 = no more items; anything else stops too
+            idx += 1;
+            let endpoint = String::from_utf16_lossy(&name[..len as usize]);
+            let mut fx: HANDLE = std::ptr::null_mut();
+            let path = format!("{endpoint}\\FxProperties");
+            match RegOpenKeyExW(root, wide(&path).as_ptr(), 0, KEY_SET_VALUE, &mut fx) {
+                0 => {}
+                2 => continue, // no FxProperties key on this endpoint — nothing to write
+                _ => { failed.push(endpoint); continue; }
+            }
+            let ok = RegSetValueExW(fx, wide(FX_DISABLE_VALUE).as_ptr(), 0, REG_DWORD,
+                data.as_ptr(), data.len() as u32) == 0;
+            RegCloseKey(fx);
+            if !ok { failed.push(endpoint); }
+        }
+        RegCloseKey(root);
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("写入音频增强设置失败（需管理员权限），{} 个端点未写入: {}",
+                failed.len(), failed.join(", ")))
+        }
+    }
+}
+
 /// Disables all audio enhancements on render endpoints (approximates voice-only playback).
 /// Real per-app AI voice isolation needs the OEM APO; we do the system-level part.
+/// Settings persist only after the system change fully succeeded (#9-9).
 pub fn denoise_set(on: bool) -> Result<(), String> {
+    fx_disable_write(on)?;
+    restart_audio()?;
     crate::settings::set_bool("spk_denoise", on);
-    let base = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render";
-    // FX properties: {1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5 = DisableEnhancements
-    let ps = format!(
-        "$ErrorActionPreference='SilentlyContinue'; \
-         Get-ChildItem 'Registry::{base}' | ForEach-Object {{ \
-           $fx = Join-Path $_.PSPath 'FxProperties'; \
-           if (Test-Path $fx) {{ New-ItemProperty -Path $fx -Name '{{1da5d803-d492-4edd-8c23-e0c0ffee7f0e}},5' -PropertyType DWord -Value {} -Force | Out-Null }} \
-         }}",
-        if on { 1 } else { 0 }
-    );
-    use std::os::windows::process::CommandExt;
-    let ok = Command::new("powershell").args(["-NoProfile", "-Command", &ps])
-        .creation_flags(0x0800_0000).output()
-        .map(|o| o.status.success()).unwrap_or(false);
-    if !ok { return Err("写入音频增强设置失败（需管理员权限）".into()); }
-    restart_audio();
     Ok(())
 }

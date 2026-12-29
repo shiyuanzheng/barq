@@ -1,33 +1,28 @@
-﻿//! Write actions shared by pages / tray / palette / policy. Every action:
-/// admin gate → busy slot → background thread → event log with source →
-/// settings persisted only on success. Backend modules are untouched.
+//! Write actions shared by pages / tray / palette / policy. Every action:
+//! admin gate → busy slot → background thread → event log with source →
+//! settings persisted only on success. Backend modules are untouched.
+//! B-class migration: egui Context params removed; repaint wake via tray::wake_ui().
 use super::state::*;
 use crate::events::{self, Level};
 use crate::{energy, its, media, net, saver, settings, tray};
-use eframe::egui;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 pub const SRC_UI: &str = "ui";
 
-/// Request a performance mode switch from any surface. `source` is the log
-/// tag ("ui" / "tray" / "hotkey" / "policy" / "Fn+Q" observations are logged
-/// by the sampler, not here).
 pub fn switch_mode(
     mode: &'static str,
     source: &'static str,
     snap: &Arc<Mutex<Snapshot>>,
     slow: &Arc<Mutex<Slow>>,
-    ctx: &egui::Context,
 ) {
     let cur = snap.lock().unwrap_or_else(|e| e.into_inner()).perf;
     if cur == mode {
         return;
     }
-    if !need_admin(slow, ctx) || !claim_busy(slow, "正在切换性能模式…") {
+    if !need_admin(slow) || !claim_busy(slow, "正在切换性能模式…") {
         return;
     }
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let e = energy::Energy::open().ok();
@@ -43,17 +38,15 @@ pub fn switch_mode(
             }
         }
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
 }
 
-pub fn set_charge(mode: &'static str, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    if !need_admin(slow, ctx) || !claim_busy(slow, "正在设置充电模式…") {
+pub fn set_charge(mode: &'static str, slow: &Arc<Mutex<Slow>>) {
+    if !need_admin(slow) || !claim_busy(slow, "正在设置充电模式…") {
         return;
     }
-    // manual charge change cancels a pending full-once policy
     saver::full_once_cancel();
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = energy::Energy::open().and_then(|en| en.set_charge_mode(mode));
@@ -68,15 +61,14 @@ pub fn set_charge(mode: &'static str, slow: &Arc<Mutex<Slow>>, ctx: &egui::Conte
             }
         }
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
 }
 
-pub fn set_usb(mode: &'static str, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    if !need_admin(slow, ctx) || !claim_busy(slow, "正在设置 USB 供电…") {
+pub fn set_usb(mode: &'static str, slow: &Arc<Mutex<Slow>>) {
+    if !need_admin(slow) || !claim_busy(slow, "正在设置 USB 供电…") {
         return;
     }
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = energy::Energy::open().and_then(|en| en.set_usb_mode(mode));
@@ -91,22 +83,19 @@ pub fn set_usb(mode: &'static str, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context)
             }
         }
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
 }
 
-pub fn set_saver(on: bool, mode: Option<&'static str>, snap: &Arc<Mutex<Snapshot>>, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
+pub fn set_saver(on: bool, mode: Option<&'static str>, snap: &Arc<Mutex<Snapshot>>, slow: &Arc<Mutex<Slow>>) {
     if !claim_busy(slow, "正在切换智能续航…") {
         return;
     }
     let mode = mode
         .map(|s| s.to_string())
         .unwrap_or_else(|| snap.lock().unwrap_or_else(|e| e.into_inner()).saver_mode.clone());
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
-        // Persist only after the action succeeded: a failed powercfg must
-        // not leave the UI claiming a state that never applied.
         let r = if on {
             saver::apply(&mode).map(|()| {
                 settings::set_bool("saver_on", true);
@@ -130,22 +119,21 @@ pub fn set_saver(on: bool, mode: Option<&'static str>, snap: &Arc<Mutex<Snapshot
             }
         }
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
 }
 
-pub fn toggle_net_monitor(on: bool, ctx: &egui::Context) {
+pub fn toggle_net_monitor(on: bool) {
     net::start_monitor(on);
     settings::set_bool("net_monitor", on);
     events::log(Level::Ok, SRC_UI, format!("net auto-recovery = {}", if on { "on" } else { "off" }));
-    ctx.request_repaint();
+    tray::wake_ui();
 }
 
-pub fn set_flip(target: bool, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    if !need_admin(slow, ctx) || !claim_busy(slow, "正在设置开盖开机…") {
+pub fn set_flip(target: bool, slow: &Arc<Mutex<Slow>>) {
+    if !need_admin(slow) || !claim_busy(slow, "正在设置开盖开机…") {
         return;
     }
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = crate::flip::set(target);
@@ -160,15 +148,14 @@ pub fn set_flip(target: bool, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
             }
         }
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
 }
 
-pub fn set_dolby(on: bool, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    if !need_admin(slow, ctx) || !claim_busy(slow, "正在切换杜比音效…") {
+pub fn set_dolby(on: bool, slow: &Arc<Mutex<Slow>>) {
+    if !need_admin(slow) || !claim_busy(slow, "正在切换杜比音效…") {
         return;
     }
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = media::dolby_set(on);
@@ -183,15 +170,14 @@ pub fn set_dolby(on: bool, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
             }
         }
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
 }
 
-pub fn set_dolby_profile(profile: String, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    if !need_admin(slow, ctx) || !claim_busy(slow, "正在切换杜比模式…") {
+pub fn set_dolby_profile(profile: String, slow: &Arc<Mutex<Slow>>) {
+    if !need_admin(slow) || !claim_busy(slow, "正在切换杜比模式…") {
         return;
     }
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = media::dolby_set_profile(&profile);
@@ -209,15 +195,14 @@ pub fn set_dolby_profile(profile: String, slow: &Arc<Mutex<Slow>>, ctx: &egui::C
             }
         }
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
 }
 
-pub fn set_denoise(on: bool, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    if !need_admin(slow, ctx) || !claim_busy(slow, "正在切换扬声器降噪…") {
+pub fn set_denoise(on: bool, slow: &Arc<Mutex<Slow>>) {
+    if !need_admin(slow) || !claim_busy(slow, "正在切换扬声器降噪…") {
         return;
     }
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = media::denoise_set(on);
@@ -232,14 +217,11 @@ pub fn set_denoise(on: bool, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
             }
         }
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
 }
 
-/// Full network repair (winsock / ip reset). Caller flow identical to the
-/// legacy deep-repair button; requires admin.
-pub fn start_deep_repair(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
-    let c2 = ctx.clone();
+pub fn start_deep_repair(slow: &Arc<Mutex<Slow>>) {
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = net::repair();
@@ -255,12 +237,12 @@ pub fn start_deep_repair(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
         );
         toast(&mut g, format!("{}\n建议重启电脑", s.join("\n")), !all_ok);
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
-    ctx.request_repaint();
+    tray::wake_ui();
 }
 
-pub fn start_diag(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
+pub fn start_diag(slow: &Arc<Mutex<Slow>>) {
     {
         let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
         if g.diag_running {
@@ -270,7 +252,6 @@ pub fn start_diag(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
     }
     tray::PAGE.store(tray::pages::NETWORK, Ordering::Relaxed);
     events::log(Level::Info, SRC_UI, "net diag started");
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = net::diag();
@@ -284,12 +265,12 @@ pub fn start_diag(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
             format!("net diag done: {} issue(s)", fails),
         );
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
-    ctx.request_repaint();
+    tray::wake_ui();
 }
 
-pub fn start_speedtest(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
+pub fn start_speedtest(slow: &Arc<Mutex<Slow>>) {
     {
         let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
         if g.speed_running {
@@ -298,7 +279,6 @@ pub fn start_speedtest(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
         g.speed_running = true;
         g.speed = Some("测速中…".into());
     }
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = net::speedtest("https://speed.cloudflare.com/__down?bytes=10000000");
@@ -313,19 +293,16 @@ pub fn start_speedtest(ctx: &egui::Context, slow: &Arc<Mutex<Slow>>) {
             Err(e) => events::log(Level::Warn, SRC_UI, format!("speedtest failed: {e}")),
         }
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
-    ctx.request_repaint();
+    tray::wake_ui();
 }
 
-/// Charge-to-full-once: switch to normal, sampler restores the previous
-/// limit when full (policy log line on completion).
-pub fn full_once(prev_charge: &str, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
-    if !need_admin(slow, ctx) || !claim_busy(slow, "正在开启临时充满…") {
+pub fn full_once(prev_charge: &str, slow: &Arc<Mutex<Slow>>) {
+    if !need_admin(slow) || !claim_busy(slow, "正在开启临时充满…") {
         return;
     }
     let prev = prev_charge.to_string();
-    let c2 = ctx.clone();
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let r = saver::full_once_start(&prev);
@@ -343,12 +320,11 @@ pub fn full_once(prev_charge: &str, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context
             }
         }
         drop(g);
-        c2.request_repaint();
+        tray::wake_ui();
     });
 }
 
-/// Geek overlay (野兽 + 全速散热). Kept as an extra switch on the perf page.
-pub fn set_geek(on: bool, snap: &Arc<Mutex<Snapshot>>, slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
+pub fn set_geek(on: bool, snap: &Arc<Mutex<Snapshot>>, slow: &Arc<Mutex<Slow>>) {
     let target = if on { "geek" } else { "performance" };
-    switch_mode(target, SRC_UI, snap, slow, ctx);
+    switch_mode(target, SRC_UI, snap, slow);
 }

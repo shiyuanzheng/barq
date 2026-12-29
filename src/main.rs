@@ -18,7 +18,7 @@ mod selfstat;
 mod procs;
 mod history;
 mod hwinfo;
-mod ui;
+mod barq;
 
 use ffi::*;
 
@@ -128,7 +128,7 @@ fn main() {
 
     match cmd {
         "status" => cmd_status(),
-        "tray" => ui::run(),
+        "tray" => barq::run(),
         "perf" => { need_admin(&args); cmd_perf(rest.first().map(|s| s.as_str()).unwrap_or("")); }
         "battery" => { need_admin(&args); cmd_battery(rest.first().map(|s| s.as_str()).unwrap_or("")); }
         "usb" => { need_admin(&args); cmd_usb(rest.first().map(|s| s.as_str()).unwrap_or("")); }

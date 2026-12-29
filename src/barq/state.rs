@@ -1,9 +1,8 @@
-﻿//! App state shared between the sampler thread and the UI thread.
+//! App state shared between the sampler thread and the GPUI UI thread.
 //! `Snapshot` = cheap hardware/driver state (1s cadence when visible).
 //! `Slow` = background job results, toasts, the global busy slot and UI-only
-//! transient state (palette / drawer / settings group).
+//! transient state. B-class migration: egui Context replaced by mpsc wake.
 use crate::{energy, flip, its, media, net, saver, settings};
-use eframe::egui;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -40,8 +39,6 @@ pub fn dolby_avail_cached() -> bool {
 }
 
 pub fn collect(read_flip: bool, drv: &mut Option<energy::Energy>) -> Snapshot {
-    // Keep the EnergyDrv handle open across ticks instead of CreateFile every
-    // tick; drop it on read failure so the next collect reopens.
     if drv.is_none() {
         *drv = energy::Energy::open().ok();
     }
@@ -73,19 +70,14 @@ pub fn collect(read_flip: bool, drv: &mut Option<energy::Energy>) -> Snapshot {
     }
 }
 
-/// Sampler-thread-owned EnergyDrv handle. The raw HANDLE is only ever used
-/// and dropped on the sampler thread, so moving it across threads is sound.
+/// Sampler-thread-owned EnergyDrv handle.
 pub struct DrvHandle(pub energy::Energy);
 unsafe impl Send for DrvHandle {}
 
 /// Window visibility for the sampler: false while hidden to the tray or
-/// minimized. The tray wake path requests a repaint, winit delivers events
-/// on restore, so update() always runs to set this back.
+/// minimized. Updated by GPUI observe_window_visibility.
 pub static VISIBLE: AtomicBool = AtomicBool::new(true);
-/// Explicit hidden-to-tray latch. The sampler's request_repaint can land one
-/// frame after close; without this latch update() would flip VISIBLE back to
-/// true and keep rendering while hidden. Cleared only on tray/flyout restore
-/// or when the window actually regains focus.
+/// Explicit hidden-to-tray latch.
 pub static HIDDEN: AtomicBool = AtomicBool::new(false);
 pub static VIS_WAKE: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
 
@@ -94,13 +86,13 @@ pub fn notify_visible() {
     VIS_WAKE.1.notify_one();
 }
 
-/// Effective visible-cadence seconds from settings (0.5 / 1 / 2 / 5).
+/// Effective visible-cadence seconds from settings (0.5 / 1 / 2 / 5 / 0=paused).
 pub fn sample_interval() -> f32 {
     match settings::get("sample_secs").as_deref() {
         Some("0.5") => 0.5,
         Some("2") => 2.0,
         Some("5") => 5.0,
-        Some("0") => 0.0, // paused (event-driven only)
+        Some("0") => 0.0,
         _ => 1.0,
     }
 }
@@ -122,11 +114,10 @@ pub struct Slow {
     pub busy: Option<String>,
     pub busy_at: Option<Instant>,
     pub toasts: Vec<Toast>,
-    // UI transients
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_focus: bool,
-    pub drawer: Option<&'static str>, // telemetry key: cpu/mem/gpu/disk/net
+    pub drawer: Option<&'static str>,
     pub settings_group: usize,
     pub mem_alert_dismissed_at: Option<Instant>,
     pub hw_hidden: bool,
@@ -140,9 +131,6 @@ pub fn toast(slow: &mut Slow, msg: impl Into<String>, err: bool) {
     slow.toasts.push(Toast { msg: msg.into(), err, at: Instant::now() });
 }
 
-/// Busy-slot watchdog: a bg thread that panics while holding the slot would
-/// leave every write button disabled forever. Claims older than this are
-/// treated as abandoned and may be re-claimed.
 const BUSY_MAX: Duration = Duration::from_secs(60);
 
 fn expire_busy(g: &mut Slow) {
@@ -184,28 +172,29 @@ pub fn is_admin() -> bool {
 }
 
 /// GUI elevation: relaunch as admin with "tray". On failure surface a toast.
-pub fn elevate(slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) {
+/// B-class: egui ViewportCommand replaced by tray::hide_main_window() FFI.
+pub fn elevate(slow: &Arc<Mutex<Slow>>) {
     match crate::elevate(&["tray".to_string()]) {
         Ok(()) => {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            crate::tray::hide_main_window();
             crate::shutdown_tray_window();
             std::thread::sleep(Duration::from_millis(150));
             std::process::exit(0);
         }
         Err(e) => {
             toast(&mut slow.lock().unwrap_or_else(|e| e.into_inner()), format!("提权失败：{e}"), true);
-            ctx.request_repaint();
+            crate::tray::wake_ui();
         }
     }
 }
 
-pub fn need_admin(slow: &Arc<Mutex<Slow>>, ctx: &egui::Context) -> bool {
+pub fn need_admin(slow: &Arc<Mutex<Slow>>) -> bool {
     if is_admin() {
         return true;
     }
     let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
     toast(&mut g, "需要管理员权限，请先提权（设置 → 通用）", true);
     drop(g);
-    ctx.request_repaint();
+    crate::tray::wake_ui();
     false
 }

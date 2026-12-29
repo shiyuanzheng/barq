@@ -1,0 +1,15 @@
+[package]
+name = "thinkbook-lite"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Lenovo ThinkBook control toolbox (no PCManager dependency)"
+
+[dependencies]
+eframe = "0.31"
+pawnio-rs = "0.1.0"
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
+panic = "abort"

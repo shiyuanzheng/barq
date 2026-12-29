@@ -1,0 +1,177 @@
+mod ffi;
+mod energy;
+mod its;
+mod flip;
+mod net;
+mod clean;
+mod tray;
+mod settings;
+mod saver;
+mod media;
+mod monitor;
+mod ui;
+
+use ffi::*;
+
+fn is_admin() -> bool { unsafe { IsUserAnAdmin() != 0 } }
+
+fn elevate(args: &[String]) -> ! {
+    let exe = std::env::current_exe().unwrap();
+    let params = args.join(" ");
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            wide("runas").as_ptr(),
+            wide(&exe.to_string_lossy()).as_ptr(),
+            wide(&params).as_ptr(),
+            std::ptr::null(),
+            1,
+        );
+    }
+    std::process::exit(0);
+}
+
+fn need_admin(args: &[String]) {
+    if !is_admin() {
+        eprintln!("[需要管理员权限，正在提权…]");
+        elevate(args);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("tray");
+    let rest = args.get(1..).unwrap_or(&[]);
+
+    match cmd {
+        "status" => cmd_status(),
+        "tray" => ui::run(),
+        "perf" => { need_admin(&args); cmd_perf(rest.first().map(|s| s.as_str()).unwrap_or("")); }
+        "battery" => { need_admin(&args); cmd_battery(rest.first().map(|s| s.as_str()).unwrap_or("")); }
+        "usb" => { need_admin(&args); cmd_usb(rest.first().map(|s| s.as_str()).unwrap_or("")); }
+        "flip" => { need_admin(&args); cmd_flip(rest.first().map(|s| s.as_str()).unwrap_or("")); }
+        "speed" => cmd_speed(rest.first().map(|s| s.as_str())),
+        "netrepair" => { need_admin(&args); cmd_netrepair(); }
+        "netdiag" => cmd_netdiag(),
+        "clean" => { need_admin(&args); cmd_clean(rest.first().and_then(|s| s.parse().ok()).unwrap_or(1)); }
+        "dolby" => { need_admin(&args); cmd_dolby(rest.first().map(|s| s.as_str()).unwrap_or("")); }
+        "saver" => { need_admin(&args); cmd_saver(rest.first().map(|s| s.as_str()).unwrap_or("")); }
+        "help" | "--help" | "-h" => usage(),
+        _ => { eprintln!("未知命令: {cmd}"); usage(); std::process::exit(1); }
+    }
+}
+
+fn usage() {
+    println!("thinkbook-lite — 轻量 ThinkBook 控制工具（不依赖联想电脑管家）");
+    println!("用法: thinkbook-lite <命令> [参数]");
+    println!("  status                 查看性能/电池/USB/开盖开机状态");
+    println!("  tray                   启动图形界面(默认)");
+    println!("  perf <intelligent|saving|performance|geek>  切换性能模式");
+    println!("  battery <conservation|normal|rapid>        充电模式");
+    println!("  usb <off|sleep|always>                     USB 常供电");
+    println!("  flip <on|off>                              开盖开机");
+    println!("  saver <on|off|balanced|extreme>            智能续航");
+    println!("  dolby <on|off>                             杜比音效开关");
+    println!("  speed [url]                                网络测速 (Mbps)");
+    println!("  netdiag                                    网络诊断(6项)");
+    println!("  netrepair                                  网络修复");
+    println!("  clean [days]                               清理临时文件(默认>1天)");
+}
+
+fn cmd_status() {
+    println!("性能模式 : {}", its::read_mode());
+    match energy::Energy::open() {
+        Ok(e) => {
+            println!("充电模式 : {}", e.charge_mode().unwrap_or("读取失败"));
+            println!("USB供电  : {}", e.usb_mode().unwrap_or("读取失败"));
+        }
+        Err(e) => println!("EnergyDrv: {e}"),
+    }
+    match flip::read() {
+        Ok(v) => println!("开盖开机 : {}", if v { "on" } else { "off" }),
+        Err(e) if e.contains("1300") => println!("开盖开机 : (需管理员权限查看/修改)"),
+        Err(e) => println!("开盖开机 : 读取失败 {e}"),
+    }
+    println!("电源计划 : {}", saver::current_plan());
+    if let Some(p) = saver::battery_percent() { println!("电池电量 : {p}%{}", if saver::on_battery() { "（使用电池）" } else { "（接通电源）" }); }
+    println!("杜比音效 : {}", if media::dolby_available() { if media::dolby_enabled() { "on" } else { "off" } } else { "本机不支持" });
+}
+
+fn cmd_perf(mode: &str) {
+    let e = energy::Energy::open().ok();
+    match its::set_mode(mode, e.as_ref()) {
+        Ok(()) => println!("性能模式已设为 {mode}，当前: {}", its::read_mode()),
+        Err(e) => { eprintln!("失败: {e}"); std::process::exit(1); }
+    }
+}
+
+fn cmd_battery(mode: &str) {
+    match energy::Energy::open().and_then(|e| e.set_charge_mode(mode)) {
+        Ok(()) => println!("充电模式已设为 {mode}"),
+        Err(e) => { eprintln!("失败: {e}"); std::process::exit(1); }
+    }
+}
+
+fn cmd_usb(mode: &str) {
+    match energy::Energy::open().and_then(|e| e.set_usb_mode(mode)) {
+        Ok(()) => println!("USB 供电已设为 {mode}"),
+        Err(e) => { eprintln!("失败: {e}"); std::process::exit(1); }
+    }
+}
+
+fn cmd_flip(v: &str) {
+    let en = match v { "on" => true, "off" => false, _ => { eprintln!("用法: flip <on|off>"); std::process::exit(1); } };
+    match flip::set(en) {
+        Ok(cur) => println!("开盖开机已设为 {}，当前: {}", v, if cur { "on" } else { "off" }),
+        Err(e) => { eprintln!("失败: {e}"); std::process::exit(1); }
+    }
+}
+
+fn cmd_speed(url: Option<&str>) {
+    let url = url.unwrap_or("https://speed.cloudflare.com/__down?bytes=10000000");
+    println!("测速中 (10MB)…");
+    match net::speedtest(url) {
+        Ok(mbps) => println!("下载速度: {mbps:.1} Mbps"),
+        Err(e) => { eprintln!("失败: {e}"); std::process::exit(1); }
+    }
+}
+
+fn cmd_netrepair() {
+    for (name, ok) in net::repair() {
+        println!("{name}: {}", if ok { "OK" } else { "失败" });
+    }
+    println!("提示: Winsock/TCP-IP 重置后建议重启。");
+}
+
+fn cmd_netdiag() {
+    for (name, detail, ok) in net::diag() {
+        println!("{} {name}: {detail}", if ok { "[OK]" } else { "[!!]" });
+    }
+}
+
+fn cmd_dolby(v: &str) {
+    let on = match v { "on" => true, "off" => false, _ => { eprintln!("用法: dolby <on|off>"); std::process::exit(1); } };
+    match media::dolby_set(on) {
+        Ok(()) => println!("杜比音效已{}（Dolby 服务已重载配置）", if on { "开启" } else { "关闭" }),
+        Err(e) => { eprintln!("失败: {e}"); std::process::exit(1); }
+    }
+}
+
+fn cmd_saver(v: &str) {
+    match v {
+        "off" => { settings::set_bool("saver_on", false); saver::restore(); println!("智能续航已关闭"); }
+        "on" | "balanced" | "extreme" => {
+            let mode = if v == "extreme" { "extreme" } else { "balanced" };
+            match saver::apply(mode) {
+                Ok(()) => { settings::set_bool("saver_on", true); settings::set("saver_mode", mode); println!("智能续航已开启（{}），当前计划: {}", if mode == "extreme" { "极致续航" } else { "智能均衡" }, saver::current_plan()); }
+                Err(e) => { eprintln!("失败: {e}"); std::process::exit(1); }
+            }
+        }
+        _ => { eprintln!("用法: saver <on|off|balanced|extreme>"); std::process::exit(1); }
+    }
+}
+
+fn cmd_clean(days: u64) {
+    let (freed, count) = clean::run(days);
+    println!("清理完成: 删除 {count} 项, 释放 {:.1} MB", freed as f64 / 1_048_576.0);
+}

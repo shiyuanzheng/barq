@@ -1,0 +1,77 @@
+#![allow(non_snake_case, non_camel_case_types, dead_code)]
+//! Minimal Win32 FFI (zero external crates).
+use std::ffi::c_void;
+
+pub type HANDLE = *mut c_void;
+pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+
+pub const GENERIC_READ: u32 = 0x8000_0000;
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
+pub const OPEN_EXISTING: u32 = 3;
+pub const FILE_SHARE_READ: u32 = 1;
+pub const FILE_SHARE_WRITE: u32 = 2;
+
+#[repr(C)]
+pub struct SERVICE_STATUS {
+    pub dwServiceType: u32,
+    pub dwCurrentState: u32,
+    pub dwControlsAccepted: u32,
+    pub dwWin32ExitCode: u32,
+    pub dwServiceSpecificExitCode: u32,
+    pub dwCheckPoint: u32,
+    pub dwWaitHint: u32,
+}
+
+#[repr(C)]
+pub struct LUID { pub LowPart: u32, pub HighPart: i32 }
+#[repr(C)]
+pub struct LUID_AND_ATTRIBUTES { pub Luid: LUID, pub Attributes: u32 }
+#[repr(C)]
+pub struct TOKEN_PRIVILEGES { pub PrivilegeCount: u32, pub Privileges: [LUID_AND_ATTRIBUTES; 1] }
+
+pub const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+pub const TOKEN_QUERY: u32 = 0x0008;
+pub const SE_PRIVILEGE_ENABLED: u32 = 2;
+pub const SC_MANAGER_CONNECT: u32 = 1;
+pub const SERVICE_QUERY_STATUS: u32 = 4;
+pub const SERVICE_USER_DEFINED_CONTROL: u32 = 0x0100;
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disp: u32, flags: u32, template: HANDLE) -> HANDLE;
+    pub fn DeviceIoControl(h: HANDLE, ioctl: u32, inb: *mut c_void, insz: u32, outb: *mut c_void, outsz: u32, ret: *mut u32, ov: *mut c_void) -> i32;
+    pub fn CloseHandle(h: HANDLE) -> i32;
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn GetFirmwareEnvironmentVariableExW(name: *const u16, guid: *const u16, buf: *mut u8, size: u32, attrs: *mut u32) -> u32;
+    pub fn SetFirmwareEnvironmentVariableExW(name: *const u16, guid: *const u16, buf: *const u8, size: u32, attrs: u32) -> i32;
+    pub fn GetLastError() -> u32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn OpenSCManagerW(machine: *const u16, db: *const u16, access: u32) -> HANDLE;
+    pub fn OpenServiceW(mgr: HANDLE, name: *const u16, access: u32) -> HANDLE;
+    pub fn ControlService(svc: HANDLE, code: u32, status: *mut SERVICE_STATUS) -> i32;
+    pub fn CloseServiceHandle(h: HANDLE) -> i32;
+    pub fn OpenProcessToken(proc: HANDLE, access: u32, token: *mut HANDLE) -> i32;
+    pub fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut LUID) -> i32;
+    pub fn AdjustTokenPrivileges(token: HANDLE, disable_all: i32, new: *mut TOKEN_PRIVILEGES, buflen: u32, prev: *mut c_void, retlen: *mut u32) -> i32;
+    pub fn RegOpenKeyExW(key: HANDLE, sub: *const u16, opts: u32, sam: u32, out: *mut HANDLE) -> i32;
+    pub fn RegQueryValueExW(key: HANDLE, name: *const u16, reserved: *mut u32, ty: *mut u32, data: *mut u8, size: *mut u32) -> i32;
+    pub fn RegCloseKey(key: HANDLE) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    pub fn IsUserAnAdmin() -> i32;
+    pub fn ShellExecuteW(hwnd: HANDLE, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> HANDLE;
+}
+
+pub const HKEY_LOCAL_MACHINE: HANDLE = 0x8000_0002isize as HANDLE;
+pub const KEY_READ: u32 = 0x20019;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn last_err() -> u32 { unsafe { GetLastError() } }

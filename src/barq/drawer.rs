@@ -2,14 +2,16 @@
 //! parameter rows. Opened by clicking a telemetry card or WARN banner;
 //! Esc / scrim / ✕ closes. MEM also lists top processes.
 use super::state::*;
-use super::theme::{mono_font, tok};
+use super::theme::{self, mono_font, tok};
 use super::widgets::*;
 use super::BarqApp;
 use gpui_kit::{
-    Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px,
-    rgb,
+    Animation, AnimationExt as _, Context, FontWeight, IntoElement, ParentElement, SharedString,
+    Styled, div, ease_out_quint, prelude::*, px, rgb,
 };
+use gpui_kit::assets::IconName;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub fn draw(
     snap: &Snapshot,
@@ -21,9 +23,9 @@ pub fn draw(
     let (title, series, ymax, color) = match key {
         "cpu" => ("CPU", &m.cpu, 100.0, tok::accent()),
         "mem" => ("内存", &m.mem, 100.0, tok::accent()),
-        "gpu" => ("GPU", &m.gpu, 100.0, tok::violet()),
-        "disk" => ("磁盘", &m.rw, m.cards.disk_ymax, tok::amber_dim()),
-        _ => ("网络", &m.net, m.cards.net_ymax, tok::green_dim()),
+        "gpu" => ("GPU", &m.gpu, 100.0, tok::accent()),
+        "disk" => ("磁盘", &m.rw, m.cards.disk_ymax, tok::accent()),
+        _ => ("网络", &m.net, m.cards.net_ymax, tok::accent()),
     };
     let slow_scrim = slow.clone();
     let slow_close = slow.clone();
@@ -103,6 +105,16 @@ pub fn draw(
 
     let mem_procs = if key == "mem" {
         let top = crate::procs::latest();
+        if top.mem.is_empty() {
+            static SPAWNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SPAWNING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                std::thread::spawn(|| {
+                    crate::procs::sample();
+                    SPAWNING.store(false, std::sync::atomic::Ordering::Relaxed);
+                    crate::tray::wake_ui();
+                });
+            }
+        }
         Some(
             div()
                 .flex()
@@ -127,6 +139,7 @@ pub fn draw(
             .absolute()
             .inset_0()
             .flex()
+            .overflow_hidden()
             .child(
                 // Scrim (click to close)
                 div()
@@ -137,16 +150,22 @@ pub fn draw(
                     .on_click(cx.listener(move |_, _, _, cx| {
                         slow_scrim.lock().unwrap_or_else(|e| e.into_inner()).drawer = None;
                         cx.notify();
-                    })),
+                    }))
+                    .with_animation(
+                        SharedString::from(format!("drawer-scrim-{key}")),
+                        Animation::new(Duration::from_millis(theme::motion::OVERLAY_MS))
+                            .with_easing(ease_out_quint()),
+                        |el, d| el.opacity(d),
+                    ),
             )
             .child(
                 // Right drawer panel
                 div()
-                    .w(px(390.))
+                    .w(px(400.))
                     .h_full()
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
+                    .gap(px(16.))
                     .bg(tok::window())
                     .border_l_1()
                     .border_color(tok::border2())
@@ -155,18 +174,19 @@ pub fn draw(
                         div()
                             .flex()
                             .items_center()
-                            .child(div().text_size(px(17.)).font_weight(FontWeight::BOLD).text_color(tok::text()).child(title))
+                            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(tok::text()).child(title))
                             .child(div().flex_1())
-                            .child(ghost_btn(
+                            .child(ghost_icon_btn(
                                 "drawer-close",
-                                "✕",
+                                IconName::X,
+                                "",
                                 cx.listener(move |_, _, _, cx| {
                                     slow_close.lock().unwrap_or_else(|e| e.into_inner()).drawer = None;
                                     cx.notify();
                                 }),
                             )),
                     )
-                    .child(big_chart(series, ymax, color, 130.0, &format!("drawer-chart-{key}")))
+                    .child(big_chart(series, ymax, color, 136.0, &format!("drawer-chart-{key}")))
                     .child(
                         div()
                             .font(mono_font())
@@ -175,7 +195,13 @@ pub fn draw(
                             .child(format!("近 {} 个采样点 · 间隔 {}s", series.len(), m.sample_secs)),
                     )
                     .child(detail_rows)
-                    .when_some(mem_procs, |d, el| d.child(el)),
+                    .when_some(mem_procs, |d, el| d.child(el))
+                    .with_animation(
+                        SharedString::from(format!("drawer-panel-{key}")),
+                        Animation::new(Duration::from_millis(theme::motion::DRAWER_MS))
+                            .with_easing(ease_out_quint()),
+                        |el, d| el.mr(px(-(1.0 - d) * 400.0)),
+                    ),
             ),
     )
 }

@@ -30,6 +30,7 @@ struct SYSTEM_POWER_STATUS {
 extern "system" { fn GetSystemPowerStatus(st: *mut SYSTEM_POWER_STATUS) -> i32; }
 
 const REG_SZ: u32 = 1;
+const REG_EXPAND_SZ: u32 = 2;
 const POWER_USER: &str = r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
 
 fn reg_sz(sub: &str, name: &str) -> Option<String> {
@@ -37,24 +38,46 @@ fn reg_sz(sub: &str, name: &str) -> Option<String> {
         let mut key: HANDLE = std::ptr::null_mut();
         if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(sub).as_ptr(), 0, KEY_READ, &mut key) != 0 { return None; }
         let mut ty: u32 = 0;
-        let mut buf = [0u8; 128];
+        let mut buf = [0u8; 256];
         let mut size: u32 = buf.len() as u32;
         let r = RegQueryValueExW(key, wide(name).as_ptr(), std::ptr::null_mut(), &mut ty, buf.as_mut_ptr(), &mut size);
         RegCloseKey(key);
-        if r != 0 || ty != REG_SZ { return None; }
+        if r != 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) { return None; }
         let u: Vec<u16> = buf[..(size as usize & !1)].chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         Some(String::from_utf16_lossy(&u).trim_end_matches('\0').to_string())
     }
 }
 
-// 注册表直读当前计划 GUID（值带花括号，剥掉），替代每次起 powercfg /getactivescheme 子进程。
-fn active_guid() -> String {
+// 注册表直读当前计划 GUID（值带花括号，剥掉），失败时回退 powercfg /getactivescheme（P2-4）。
+fn active_scheme() -> (String, String) {
     if let Some(v) = reg_sz(POWER_USER, "ActiveScheme") {
         let g = v.trim().trim_matches(|c| c == '{' || c == '}');
-        if !g.is_empty() { return g.to_string(); }
+        if !g.is_empty() { return (g.to_ascii_lowercase(), String::new()); }
     }
-    String::new()
+    use std::os::windows::process::CommandExt;
+    if let Ok(out) = Command::new("powercfg")
+        .args(["/getactivescheme"])
+        .creation_flags(0x0800_0000)
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let guid = s
+                .split_whitespace()
+                .find(|tok| tok.len() == 36 && tok.chars().filter(|&c| c == '-').count() == 4)
+                .map(|g| g.to_ascii_lowercase())
+                .unwrap_or_default();
+            let friendly = s
+                .rfind('(')
+                .and_then(|start| s[start + 1..].find(')').map(|end| s[start + 1..start + 1 + end].trim().to_string()))
+                .unwrap_or_default();
+            if !guid.is_empty() || !friendly.is_empty() {
+                return (guid, friendly);
+            }
+        }
+    }
+    (String::new(), String::new())
 }
 
 /// mode: "balanced" (智能均衡) | "extreme" (极致续航)
@@ -72,8 +95,19 @@ pub fn apply(mode: &str) -> Result<(), String> {
 }
 
 pub fn current_plan() -> String {
-    let g = active_guid();
-    if g == SAVER { "极致续航".into() } else if g == BALANCED { "智能均衡".into() } else { format!("自定义 ({g})") }
+    let (g, name) = active_scheme();
+    if g.eq_ignore_ascii_case(SAVER) {
+        "极致续航".into()
+    } else if g.eq_ignore_ascii_case(BALANCED) {
+        "智能均衡".into()
+    } else if !name.is_empty() {
+        name
+    } else if !g.is_empty() {
+        let short = g.chars().take(8).collect::<String>();
+        format!("自定义 ({short})")
+    } else {
+        "自定义".into()
+    }
 }
 
 pub fn battery_percent() -> Option<u8> {

@@ -103,7 +103,7 @@ pub struct MonState {
     /// Per-logical-core utilization (PDH Processor Information), NaN when absent.
     pub cores: Vec<f32>,
     /// 'P' / 'E' / '?' per logical core (CPUID core-type probe).
-    pub core_kinds: Vec<u8>,
+    pub core_kinds: &'static [u8],
     /// Self footprint: process CPU% (whole machine) and working set MB.
     pub self_cpu: f32,
     pub self_mem_mb: f32,
@@ -114,8 +114,8 @@ pub struct MonState {
     pub gpu_ded_mb: f32,
     /// Battery percent history (slow ring, ~1/min) for the 24h trend.
     pub batt_hist: Vec<f32>,
-    /// When this snapshot was taken (sparkline scroll interpolation).
-    pub sampled_at: Instant,
+    /// Disk active time % (NAN when unavailable) — drives card status word (P2-5).
+    pub disk_act: f32,
     /// CPU temperature in °C (NAN when the sensor is off); drives the warn dot.
     pub temp_c: f32,
     pub sensor_state: u8,
@@ -131,17 +131,13 @@ pub struct MonCards {
     pub cpu_sub: String,
     pub mem_big: String,
     pub mem_sub: String,
-    pub mem_range: String,
     pub disk_big: String,
     pub disk_unit: String,
-    pub disk_range: String,
     pub disk_sub: String,
     pub net_big: String,
     pub net_unit: String,
-    pub net_range: String,
     pub net_sub: String,
     pub gpu_big: String,
-    pub gpu_range: String,
     pub gpu_sub: String,
     pub disk_ymax: f32,
     pub net_ymax: f32,
@@ -156,14 +152,14 @@ impl Default for MonState {
             net: Vec::new(),
             gpu: Vec::new(),
             cores: Vec::new(),
-            core_kinds: Vec::new(),
+            core_kinds: &[],
             self_cpu: f32::NAN,
             self_mem_mb: f32::NAN,
             sample_secs: 1.0,
             sample_note: "窗口可见",
             gpu_ded_mb: f32::NAN,
             batt_hist: Vec::new(),
-            sampled_at: Instant::now(),
+            disk_act: f32::NAN,
             temp_c: f32::NAN,
             sensor_state: 0,
             cards: MonCards::default(),
@@ -184,6 +180,7 @@ struct Monitor {
     net_ok: bool,
     gpu_ok: bool,
     gpu_type: String,
+    last_gpu: f32,
     freq_mhz: f32,
     last_rx: f32,
     last_tx: f32,
@@ -198,8 +195,10 @@ struct Monitor {
     c_r: usize,
     c_w: usize,
     c_idle: usize,
+    gpu_query: usize,
     gpu_counters: Vec<(usize, String)>,
     gpu_expand_at: u32,
+    gpu_ticks: u32,
     core_counters: Vec<usize>,
     core_ok: bool,
     core_tried: bool,
@@ -234,6 +233,7 @@ impl Monitor {
             net_ok: false,
             gpu_ok: false,
             gpu_type: String::new(),
+            last_gpu: f32::NAN,
             freq_mhz: f32::NAN,
             last_rx: f32::NAN,
             last_tx: f32::NAN,
@@ -248,8 +248,10 @@ impl Monitor {
             c_r: 0,
             c_w: 0,
             c_idle: 0,
+            gpu_query: 0,
             gpu_counters: Vec::new(),
             gpu_expand_at: 0,
+            gpu_ticks: 0,
             core_counters: Vec::new(),
             core_ok: false,
             core_tried: false,
@@ -355,12 +357,17 @@ impl Monitor {
                             rw = (r + w) as f32;
                             act = (100.0 - ip as f32).clamp(0.0, 100.0);
                         }
-                        if self.gpu_ok {
+                        if self.gpu_ok && (self.pdh_ticks % 2 == 0 || self.gpu_ticks < 2) {
                             let (mx, ty) = self.gpu_max();
                             gpu = mx;
                             if mx.is_finite() {
-                                self.gpu_type = ty;
+                                self.last_gpu = mx;
+                                if !ty.is_empty() {
+                                    self.gpu_type = ty;
+                                }
                             }
+                        } else if self.gpu_ok && self.last_gpu.is_finite() {
+                            gpu = self.last_gpu;
                         }
                     }
                 }
@@ -557,10 +564,20 @@ impl Monitor {
     /// shape incl. canonical NULL-buffer sizing — see #106). Instances are
     /// re-expanded every 45 ticks because they come and go with processes.
     fn gpu_max(&mut self) -> (f32, String) {
+        // Keep GPU Engine counters in their own query collected at 2s cadence:
+        // Windows can expose 800+ instances (many with empty engtype_).
+        if self.gpu_query == 0 {
+            let mut gq = 0usize;
+            if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut gq) } != 0 {
+                self.gpu_ok = false;
+                return (f32::NAN, String::new());
+            }
+            self.gpu_query = gq;
+        }
         if self.pdh_ticks >= self.gpu_expand_at {
-            // Re-expansion costs 10-50ms with many instances; 45s keeps the
-            // process churn coverage without the every-10s spike.
-            self.gpu_expand_at = self.pdh_ticks + 45;
+            // Re-expansion costs 10-50ms with many instances; 60 ticks keeps the
+            // process churn coverage without frequent kernel spikes.
+            self.gpu_expand_at = self.pdh_ticks + 60;
             let paths = expand_wildcard("\\GPU Engine(*)\\Utilization Percentage");
             if !paths.is_empty() {
                 unsafe {
@@ -572,31 +589,35 @@ impl Monitor {
                     }
                 }
                 self.gpu_counters.clear();
+                self.gpu_ticks = 0;
                 for path in paths {
-                    let ty = path
-                        .rsplit_once("engtype_")
-                        .map(|(_, rest)| rest.trim_end_matches(')').to_string())
-                        .unwrap_or_default();
+                    let Some((_, rest)) = path.rsplit_once("engtype_") else { continue };
+                    let ty = rest.split(')').next().unwrap_or(rest);
+                    // Skip unnamed engine instances (~35% of counters on Iris Xe).
+                    if ty.is_empty() {
+                        continue;
+                    }
                     let mut h = 0usize;
                     let rc = unsafe {
-                        PdhAddEnglishCounterW(self.query, wide(&path).as_ptr(), 0, &mut h)
+                        PdhAddEnglishCounterW(self.gpu_query, wide(&path).as_ptr(), 0, &mut h)
                     };
                     if rc == 0 {
-                        self.gpu_counters.push((h, ty));
+                        self.gpu_counters.push((h, ty.to_string()));
                     }
                 }
                 if !self.gpu_counters.is_empty() {
                     self.gpu_ok = true;
-                    // newly added rate counters need one collection to prime
+                    let _ = unsafe { PdhCollectQueryData(self.gpu_query) };
+                    self.gpu_ticks = 1;
+                    // Newly added rate counters need one collection to prime;
+                    // keep last valid reading so the card never flashes `… %` (P2-7).
+                    if self.last_gpu.is_finite() {
+                        return (self.last_gpu, self.gpu_type.clone());
+                    }
                     return (f32::NAN, String::new());
                 }
-                // every add failed: fall through and read the (empty) set,
-                // retry expansion next tick
                 self.gpu_expand_at = self.pdh_ticks + 1;
             } else if !self.gpu_counters.is_empty() {
-                // 0 instances right now: keep the existing counters, retry
-                // next tick (a transient enumeration gap must not blank the
-                // GPU card for a whole expansion period).
                 self.gpu_expand_at = self.pdh_ticks + 1;
             } else {
                 self.gpu_expand_at = self.pdh_ticks + 5;
@@ -605,6 +626,13 @@ impl Monitor {
         }
         if !self.gpu_ok {
             return (f32::NAN, String::new());
+        }
+        if unsafe { PdhCollectQueryData(self.gpu_query) } != 0 {
+            return (self.last_gpu, self.gpu_type.clone());
+        }
+        self.gpu_ticks = self.gpu_ticks.saturating_add(1);
+        if self.gpu_ticks < 2 {
+            return (self.last_gpu, self.gpu_type.clone());
         }
         // Group by engine type without per-tick String clones / HashMap:
         // engine types are few, a linear scan over a small Vec is cheaper.
@@ -635,14 +663,14 @@ impl Monitor {
             net: self.net.iter().copied().collect(),
             gpu: self.gpu.iter().copied().collect(),
             cores: CORE_LOADS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect(),
-            core_kinds: core_kinds().to_vec(),
+            core_kinds: core_kinds(),
             self_cpu: SELF_CPU.load(Ordering::Relaxed),
             self_mem_mb: SELF_MEM.load(Ordering::Relaxed),
             sample_secs: SAMPLE_SECS.load(Ordering::Relaxed),
             sample_note: note_str(SAMPLE_NOTE.load(Ordering::Relaxed)),
             gpu_ded_mb: GPU_DED_MB.load(Ordering::Relaxed),
             batt_hist: crate::history::battery_series(),
-            sampled_at: Instant::now(),
+            disk_act: self.act.back().copied().unwrap_or(f32::NAN),
             temp_c: self.temp_c,
             sensor_state: if SENSOR_ON.load(Ordering::Relaxed) {
                 1
@@ -677,16 +705,6 @@ impl Monitor {
                 (format!("{:.2}", b / GB), "GB/s")
             }
         };
-        let rate_str = |bps: f32| -> String {
-            let b = bps as f64;
-            if b < 1_048_576.0 {
-                format!("{:.0} KB/s", b / 1024.0)
-            } else if b < GB {
-                format!("{:.1} MB/s", b / 1_048_576.0)
-            } else {
-                format!("{:.2} GB/s", b / GB)
-            }
-        };
         let rate_short = |bps: f32| -> String {
             let b = bps as f64;
             if !b.is_finite() || b < 0.0 {
@@ -698,7 +716,7 @@ impl Monitor {
             } else if b >= 1024.0 {
                 format!("{:.0}K", b / 1024.0)
             } else {
-                format!("{:.0}", b)
+                format!("{:.0}B", b)
             }
         };
         let adaptive_ymax = |series: &VecDeque<f32>, floor: f32| -> f32 {
@@ -736,20 +754,18 @@ impl Monitor {
             s
         };
 
-        let (mem_big, mem_sub, mem_range) = if self.mem_total > 0 {
+        let (mem_big, mem_sub) = if self.mem_total > 0 {
             (
                 format!("{:.1}/{:.1}", self.mem_used as f64 / GB, self.mem_total as f64 / GB),
                 format!("\u{5360}\u{7528} {:.0}%", self.mem_used as f64 / self.mem_total as f64 * 100.0),
-                format!("{:.1} GB", self.mem_total as f64 / GB),
             )
         } else {
-            (ellipsis.to_string(), String::new(), ellipsis.to_string())
+            (ellipsis.to_string(), String::new())
         };
 
         let disk_ymax = adaptive_ymax(&self.rw, 1_048_576.0);
         let (disk_big, disk_unit) = rate_split(last(&self.rw));
         let act = last(&self.act);
-        let disk_range = if !self.disk_ok { unavailable.to_string() } else { rate_str(disk_ymax) };
         let disk_sub = if !self.disk_ok {
             unavailable.to_string()
         } else if act.is_finite() {
@@ -760,7 +776,6 @@ impl Monitor {
 
         let net_ymax = adaptive_ymax(&self.net, 1024.0);
         let (net_big, net_unit) = rate_split(last(&self.net));
-        let net_range = if !self.net_ok { unavailable.to_string() } else { rate_str(net_ymax) };
         let net_sub = if !self.net_ok {
             unavailable.to_string()
         } else if self.last_rx.is_finite() && self.last_tx.is_finite() {
@@ -771,7 +786,6 @@ impl Monitor {
 
         let gpu_last = last(&self.gpu);
         let gpu_big = if self.gpu_ok && gpu_last.is_finite() { format!("{:.0}", gpu_last) } else { ellipsis.to_string() };
-        let gpu_range = if self.gpu_ok { "100%".to_string() } else { unavailable.to_string() };
         let gpu_sub = if !self.gpu_ok {
             unavailable.to_string()
         } else if gpu_last.is_finite() {
@@ -789,17 +803,13 @@ impl Monitor {
             cpu_sub,
             mem_big,
             mem_sub,
-            mem_range,
             disk_big,
             disk_unit: disk_unit.to_string(),
-            disk_range,
             disk_sub,
             net_big,
             net_unit: net_unit.to_string(),
-            net_range,
             net_sub,
             gpu_big,
-            gpu_range,
             gpu_sub,
             disk_ymax,
             net_ymax,
@@ -967,10 +977,6 @@ pub fn pl1_watts() -> f32 {
     PL1_W.load(Ordering::Relaxed)
 }
 
-pub fn driver_available() -> bool {
-    pawnio::is_device_available()
-}
-
 /// Drained by the UI thread to surface sensor auto-disable notices as toasts.
 pub fn take_sensor_event() -> Option<String> {
     SENSOR_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).pop()
@@ -978,7 +984,7 @@ pub fn take_sensor_event() -> Option<String> {
 
 fn module_cache_path() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
-    let dir = std::path::Path::new(&base).join("ThinkBookLite").join("modules");
+    let dir = std::path::Path::new(&base).join("Barq").join("modules");
     let _ = std::fs::create_dir_all(&dir);
     dir.join(MODULE_NAME)
 }
@@ -990,8 +996,8 @@ fn module_cache_path() -> std::path::PathBuf {
 /// a .bin matching the pinned SHA-256.
 fn download_module() -> Result<Vec<u8>, String> {
     eprintln!("[sensor] download start: {MODULE_ZIP_URL}");
-    let tmp = std::env::temp_dir().join("thinkbook-lite-intelmsr.zip");
-    let ex = std::env::temp_dir().join("thinkbook-lite-intelmsr-x");
+    let tmp = std::env::temp_dir().join("barq-intelmsr.zip");
+    let ex = std::env::temp_dir().join("barq-intelmsr-x");
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_dir_all(&ex);
     std::fs::create_dir_all(&ex).map_err(|e| e.to_string())?;

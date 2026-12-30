@@ -4,7 +4,7 @@
 //! static + mpsc UiCmd sender. UI rendering lives in barq/ (GPUI).
 use crate::ffi::wide;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 
 /// Navigation requested by tray menu / card clicks. 0 = overview.
@@ -18,7 +18,6 @@ pub mod pages {
     pub const HARDWARE: usize = 5;
     pub const CLEAN: usize = 6;
     pub const SETTINGS: usize = 7;
-    pub const COUNT: usize = 8;
 }
 
 /// A mode-change request from any surface (tray / hotkey / palette / cards).
@@ -32,13 +31,15 @@ pub static MODE_REQ_SRC: AtomicUsize = AtomicUsize::new(0);
 pub enum UiCmd {
     /// Repaint wake (sampler tick, action completion, etc.)
     Notify,
-    /// Toggle the tray flyout window.
-    ToggleFlyout,
 }
 
 static UI_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<UiCmd>>>> = OnceLock::new();
-/// Main window HWND (isize), set by GPUI on first render. Used for hide/show/wake.
-pub static MAIN_HWND: OnceLock<isize> = OnceLock::new();
+/// Main window HWND (isize), 0 while hidden/destroyed. Used for hide/show/wake.
+pub static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_main_hwnd(hwnd: isize) {
+    MAIN_HWND.store(hwnd, Ordering::Relaxed);
+}
 
 /// Register the UI command sender (called once from GPUI app init).
 pub fn set_ui_tx(tx: std::sync::mpsc::Sender<UiCmd>) {
@@ -50,6 +51,126 @@ pub fn send_cmd(cmd: UiCmd) {
     if let Some(lock) = UI_TX.get() {
         if let Some(tx) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = tx.send(cmd);
+        }
+    }
+}
+
+/// Spawn a child UI process (`barq.exe ui ...`) passing our daemon PID.
+pub fn spawn_ui(args: &[&str], daemon_pid: u32) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("ui").args(args).env("BARQ_DAEMON_PID", daemon_pid.to_string());
+    let _ = cmd.spawn();
+}
+
+/// Signal the UI process to exit cleanly (named auto-reset event).
+pub fn signal_ui_quit() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> crate::ffi::HANDLE;
+        fn SetEvent(h: crate::ffi::HANDLE) -> i32;
+    }
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide("Local\\BarqQuitUi").as_ptr());
+        if !h.is_null() {
+            SetEvent(h);
+            crate::ffi::CloseHandle(h);
+        }
+    }
+}
+
+/// Signal the standalone tray flyout to toggle/close if already open.
+pub fn signal_flyout_toggle() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> crate::ffi::HANDLE;
+        fn SetEvent(h: crate::ffi::HANDLE) -> i32;
+    }
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide("Local\\BarqFlyoutClose").as_ptr());
+        if !h.is_null() {
+            SetEvent(h);
+            crate::ffi::CloseHandle(h);
+            return true;
+        }
+    }
+    false
+}
+
+/// Show/focus existing Barq main window, or return false if none exists.
+pub fn focus_existing_main_window() -> bool {
+    unsafe {
+        let h = FindWindowW(wide("Zed::Window").as_ptr(), wide("Barq").as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        if IsIconic(h) != 0 {
+            ShowWindow(h, 9); // SW_RESTORE
+        }
+        ShowWindow(h, SW_SHOW);
+        SetForegroundWindow(h);
+        true
+    }
+}
+
+/// Return daemon PID (env BARQ_DAEMON_PID when running in UI child process).
+pub fn daemon_pid() -> u32 {
+    std::env::var("BARQ_DAEMON_PID")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(std::process::id)
+}
+
+/// True when a separate sibling daemon process is running and owns background
+/// monitors (network monitor, AC/power policies, history ticks).
+pub fn has_live_daemon() -> bool {
+    let pid = daemon_pid();
+    if pid == std::process::id() {
+        return false;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> crate::ffi::HANDLE;
+        fn WaitForSingleObject(h: crate::ffi::HANDLE, ms: u32) -> u32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 258;
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        crate::ffi::CloseHandle(h);
+        alive
+    }
+}
+
+pub fn nav_req_path() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
+    std::path::Path::new(&base).join("Barq").join("nav.req")
+}
+
+/// Ask an already-open sibling UI process to navigate to `page`.
+pub fn request_nav(page: usize) {
+    let p = nav_req_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&p, page.to_string());
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> crate::ffi::HANDLE;
+        fn SetEvent(h: crate::ffi::HANDLE) -> i32;
+    }
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide("Local\\BarqNavPage").as_ptr());
+        if !h.is_null() {
+            SetEvent(h);
+            crate::ffi::CloseHandle(h);
         }
     }
 }
@@ -82,7 +203,6 @@ const NIF_ICON: u32 = 2;
 const NIF_TIP: u32 = 4;
 const IDI_APPLICATION: usize = 32512;
 const GWLP_USERDATA: i32 = -21;
-const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 
 static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
@@ -149,11 +269,11 @@ extern "system" {
     fn TrackPopupMenu(menu: HMENU, flags: u32, x: i32, y: i32, res: i32, hwnd: HWND, rect: *const c_void) -> i32;
     fn DestroyMenu(menu: HMENU) -> i32;
     fn LoadIconW(inst: HINSTANCE, id: usize) -> HICON;
+    fn LoadImageW(inst: HINSTANCE, name: *const u16, img_type: u32, cx: i32, cy: i32, load: u32) -> HICON;
     fn PostMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i32;
     fn GetWindowLongPtrW(hwnd: HWND, idx: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: HWND, idx: i32, value: isize) -> isize;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-    fn IsWindowVisible(hwnd: HWND) -> i32;
     fn IsIconic(hwnd: HWND) -> i32;
 }
 #[link(name = "shell32")]
@@ -168,23 +288,174 @@ extern "system" {
     fn CreateMutexW(sa: *mut c_void, initial_owner: i32, name: *const u16) -> crate::ffi::HANDLE;
 }
 
-/// Spawn the tray thread. No egui context needed; UI wake via mpsc + HWND FFI.
+/// Spawn the tray thread (used inside single-process fallback, if ever needed).
+#[allow(dead_code)]
 pub fn spawn() {
     std::thread::spawn(|| unsafe { tray_thread() });
 }
 
-/// Single-instance check via a named mutex (shared name with egui version).
+/// Run the headless daemon directly on the current thread (no GPUI, no D3D11,
+/// ~6-12 MB Private Bytes). Opens the UI child process only on demand.
+pub fn run_daemon(open_ui_on_start: bool) {
+    crate::events::load();
+    crate::history::load();
+    crate::net::set_repair_count(crate::settings::get_u64("net_repair_count", 0));
+    crate::net::start_monitor(crate::settings::get_bool("net_monitor", true));
+    if instance_running() {
+        return;
+    }
+    crate::events::log(
+        crate::events::Level::Ok,
+        "daemon",
+        format!("started · pid {} (headless)", std::process::id()),
+    );
+    spawn_daemon_loop();
+    if open_ui_on_start {
+        spawn_ui(&[], std::process::id());
+    }
+    unsafe { tray_thread(); }
+}
+
+fn spawn_daemon_loop() {
+    std::thread::spawn(|| {
+        let mut prev_mode = crate::its::read_mode();
+        let mut prev_ac = crate::saver::on_battery();
+        let mut pre_unplug: Option<&'static str> = None;
+        let mut batt_alerted = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let mode = crate::its::read_mode();
+            let on_battery = crate::saver::on_battery();
+            let batt = crate::saver::battery_percent();
+            if mode != prev_mode {
+                let already_logged = crate::events::recently_logged_mode(mode, 10);
+                if !already_logged {
+                    crate::events::log(
+                        crate::events::Level::Acc,
+                        "Fn+Q",
+                        format!("mode: {prev_mode} → {mode} (external)"),
+                    );
+                    if crate::settings::get_bool("osd", true) {
+                        let (name, glyph) = match mode {
+                            "saving" => ("节能模式", "节"),
+                            "intelligent" => ("均衡模式", "衡"),
+                            "performance" => ("野兽模式", "兽"),
+                            "geek" => ("极速模式", "极"),
+                            _ => ("", ""),
+                        };
+                        if !name.is_empty() {
+                            let acs = if !on_battery { "AC 接入" } else { "电池供电" };
+                            spawn_ui(&["--osd", name, &format!("功耗上限 — · {acs}"), glyph], std::process::id());
+                        }
+                    }
+                }
+                prev_mode = mode;
+            }
+            if on_battery != prev_ac {
+                crate::events::log(
+                    crate::events::Level::Info,
+                    "daemon",
+                    if on_battery {
+                        "ac: unplugged".to_string()
+                    } else {
+                        format!(
+                            "ac: plugged · battery {}%",
+                            batt.map(|p| p.to_string()).unwrap_or_else(|| "—".into())
+                        )
+                    },
+                );
+                if crate::settings::get_bool("unplug_saving", false) {
+                    if on_battery && mode != "saving" {
+                        pre_unplug = Some(mode);
+                        let e = crate::energy::Energy::open().ok();
+                        match crate::its::set_mode("saving", e.as_ref()) {
+                            Ok(()) => crate::events::log(crate::events::Level::Acc, "policy", format!("unplug: {mode} → saving")),
+                            Err(err) => crate::events::log(crate::events::Level::Err, "policy", format!("unplug switch failed: {err}")),
+                        }
+                    } else if !on_battery {
+                        if let Some(prev) = pre_unplug.take() {
+                            if prev != "saving" {
+                                let e = crate::energy::Energy::open().ok();
+                                match crate::its::set_mode(prev, e.as_ref()) {
+                                    Ok(()) => crate::events::log(crate::events::Level::Acc, "policy", format!("plug-back: saving → {prev}")),
+                                    Err(err) => crate::events::log(crate::events::Level::Err, "policy", format!("plug-back restore failed: {err}")),
+                                }
+                            }
+                        }
+                    }
+                }
+                prev_ac = on_battery;
+            }
+            if crate::settings::get_bool("alerts", true) {
+                let batt_th = crate::settings::get_u64("batt_threshold", 20) as u8;
+                if on_battery && batt.map(|b| b <= batt_th).unwrap_or(false) {
+                    if !batt_alerted {
+                        batt_alerted = true;
+                        let p = batt.unwrap_or(0);
+                        crate::events::log(crate::events::Level::Warn, "daemon", format!("battery: {p}% (threshold {batt_th}%)"));
+                        spawn_ui(&["--osd", "电量不足", &format!("剩余 {p}%"), "电"], std::process::id());
+                    }
+                } else if !on_battery || batt.map(|b| b > batt_th + 5).unwrap_or(false) {
+                    batt_alerted = false;
+                }
+            }
+            crate::saver::full_once_tick();
+            crate::history::tick(batt);
+        }
+    });
+}
+
+/// Load the embedded Barq application icon (resource ID 1) at the given pixel
+/// size, falling back to LoadIconW / IDI_APPLICATION if unavailable.
+pub unsafe fn load_app_icon(size: i32) -> HICON {
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTCOLOR: u32 = 0;
+    let inst = GetModuleHandleW(std::ptr::null());
+    let h = LoadImageW(inst, 1usize as *const u16, IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
+    if !h.is_null() {
+        return h;
+    }
+    let h = LoadIconW(inst, 1);
+    if !h.is_null() {
+        return h;
+    }
+    LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+}
+
+/// Non-owning single-instance probe for `launch`: if the daemon mutex already
+/// exists, wake its tray window and return true without creating/holding the mutex.
+pub fn wake_existing_daemon() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> crate::ffi::HANDLE;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide("Local\\BarqSingleInstance").as_ptr()) };
+    if h.is_null() {
+        return false;
+    }
+    unsafe {
+        crate::ffi::CloseHandle(h);
+        let tw = FindWindowW(wide("BarqTray").as_ptr(), std::ptr::null());
+        if !tw.is_null() {
+            PostMessageW(tw, WAKE_MSG, 0, 0);
+        }
+    }
+    true
+}
+
+/// Single-instance check via a named mutex (owned by the headless daemon).
 pub fn instance_running() -> bool {
     static INIT: Once = Once::new();
     static OTHER: AtomicBool = AtomicBool::new(false);
     INIT.call_once(|| unsafe {
-        let h = CreateMutexW(std::ptr::null_mut(), 1, wide("Local\\ThinkBookLiteSingleInstance").as_ptr());
+        let h = CreateMutexW(std::ptr::null_mut(), 1, wide("Local\\BarqSingleInstance").as_ptr());
         OTHER.store(!h.is_null() && crate::ffi::last_err() == ERROR_ALREADY_EXISTS, Ordering::Relaxed);
     });
     if OTHER.load(Ordering::Relaxed) {
         eprintln!("barq: another instance holds the mutex; waking it and exiting");
         unsafe {
-            let h = FindWindowW(wide("TBLiteTray").as_ptr(), std::ptr::null());
+            let h = FindWindowW(wide("BarqTray").as_ptr(), std::ptr::null());
             if !h.is_null() {
                 PostMessageW(h, WAKE_MSG, 0, 0);
             }
@@ -194,49 +465,38 @@ pub fn instance_running() -> bool {
     false
 }
 
-/// Hide the main window to tray (FFI, called from close handler / elevate).
-pub fn hide_main_window() {
-    if let Some(&hwnd) = MAIN_HWND.get() {
-        unsafe { ShowWindow(hwnd as HWND, SW_HIDE); }
-    }
-}
-
-/// Show + foreground the main window (tray wake / single-instance wake).
-pub fn show_main_window() {
-    if let Some(&hwnd) = MAIN_HWND.get() {
-        unsafe {
-            let h = hwnd as HWND;
-            if IsIconic(h) != 0 {
-                ShowWindow(h, 9); // SW_RESTORE
-            }
-            ShowWindow(h, SW_SHOW);
-            SetForegroundWindow(h);
-        }
-    }
-}
-
 fn show_main() {
-    show_main_window();
-    wake_ui();
+    if !focus_existing_main_window() {
+        spawn_ui(&[], std::process::id());
+    }
 }
 
 fn go_page(p: usize) {
-    PAGE.store(p, Ordering::Relaxed);
-    show_main();
+    if focus_existing_main_window() {
+        request_nav(p);
+        return;
+    }
+    let ps = p.to_string();
+    spawn_ui(&["--page", &ps], std::process::id());
 }
 
 unsafe fn menu(hwnd: HWND) {
     let m = CreatePopupMenu();
-    let items: [(&str, usize); 6] = [
-        ("显示主界面", 901),
-        ("节能模式", 911),
-        ("均衡模式", 912),
-        ("野兽模式", 913),
-        ("电源与电池", 914),
-        ("退出", 900),
+    let cur = crate::its::read_mode();
+    const MF_CHECKED: u32 = 0x0008;
+    let mode_flag = |key: &str| -> u32 {
+        if cur == key || (key == "performance" && cur == "geek") { MF_CHECKED } else { 0 }
+    };
+    let items: [(&str, usize, u32); 6] = [
+        ("显示主界面", 901, 0),
+        ("节能模式", 911, mode_flag("saving")),
+        ("均衡模式", 912, mode_flag("intelligent")),
+        ("野兽模式", 913, mode_flag("performance")),
+        ("电源与电池", 914, 0),
+        ("退出", 900, 0),
     ];
-    for (label, id) in items {
-        AppendMenuW(m, 0, id, wide(label).as_ptr());
+    for (label, id, flags) in items {
+        AppendMenuW(m, flags, id, wide(label).as_ptr());
     }
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
@@ -245,12 +505,30 @@ unsafe fn menu(hwnd: HWND) {
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);
     match cmd {
-        900 => { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
+        900 => {
+            signal_ui_quit();
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
         901 => show_main(),
         911..=913 => {
-            MODE_REQ_SRC.store(1, Ordering::Relaxed);
-            MODE_REQ.store((cmd - 910) as usize, Ordering::Relaxed);
-            wake_ui();
+            let mode = ["saving", "intelligent", "performance"][(cmd - 911) as usize];
+            if !crate::is_admin() {
+                spawn_ui(&["--osd", "需要管理员权限", "请先在设置中提权", "权"], std::process::id());
+                return;
+            }
+            std::thread::spawn(move || {
+                let prev = crate::its::read_mode();
+                let e = crate::energy::Energy::open().ok();
+                match crate::its::set_mode(mode, e.as_ref()) {
+                    Ok(()) => {
+                        crate::events::log(crate::events::Level::Acc, "tray", format!("mode: {prev} → {mode}"));
+                    }
+                    Err(err) => {
+                        crate::events::log(crate::events::Level::Err, "tray", format!("mode switch failed: {err}"));
+                    }
+                }
+            });
         }
         914 => go_page(pages::POWER),
         _ => {}
@@ -267,7 +545,15 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             TRAY_MSG => {
                 let ev = (l as u32) & 0xFFFF;
                 if ev == WM_LBUTTONUP {
-                    send_cmd(UiCmd::ToggleFlyout);
+                    static LAST_SPAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let now = crate::ffi::GetTickCount64();
+                    if !signal_flyout_toggle() && crate::settings::get_bool("flyout", true) {
+                        let prev = LAST_SPAWN.load(Ordering::Relaxed);
+                        if now.saturating_sub(prev) >= 800 {
+                            LAST_SPAWN.store(now, Ordering::Relaxed);
+                            spawn_ui(&["--flyout"], std::process::id());
+                        }
+                    }
                 } else if ev == WM_RBUTTONUP {
                     menu(hwnd);
                 }
@@ -300,29 +586,29 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 unsafe fn tray_thread() {
     let inst = GetModuleHandleW(std::ptr::null());
     TASKBAR_MSG.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
-    let class = wide("TBLiteTray");
+    let class = wide("BarqTray");
     let wc = WNDCLASSW {
         style: 0,
         lpfnWndProc: tray_wndproc,
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: inst,
-        hIcon: std::ptr::null_mut(),
+        hIcon: load_app_icon(32),
         hCursor: std::ptr::null_mut(),
         hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
         lpszClassName: class.as_ptr(),
     };
     if RegisterClassW(&wc) == 0 {
-        eprintln!("barq: RegisterClassW(TBLiteTray) failed err={}", crate::ffi::last_err());
+        eprintln!("barq: RegisterClassW(BarqTray) failed err={}", crate::ffi::last_err());
         return;
     }
     let hwnd = CreateWindowExW(
-        0, class.as_ptr(), wide("TBLiteTrayHost").as_ptr(), 0,
+        0, class.as_ptr(), wide("BarqTrayHost").as_ptr(), 0,
         0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null_mut(),
     );
     if hwnd.is_null() {
-        eprintln!("barq: CreateWindowExW(TBLiteTrayHost) failed err={}", crate::ffi::last_err());
+        eprintln!("barq: CreateWindowExW(BarqTrayHost) failed err={}", crate::ffi::last_err());
         return;
     }
 
@@ -332,7 +618,7 @@ unsafe fn tray_thread() {
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = TRAY_MSG;
-    nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+    nid.hIcon = load_app_icon(16);
     let tip = wide("Barq for ThinkBook 14+");
     for (i, c) in tip.iter().enumerate().take(127) {
         nid.szTip[i] = *c;

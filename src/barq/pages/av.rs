@@ -8,13 +8,15 @@ use crate::barq::widgets::*;
 use crate::barq::BarqApp;
 use crate::media;
 use gpui_kit::{
-    Context, IntoElement, ParentElement, Styled, div, prelude::*, px, rgb,
+    Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px,
 };
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Icon, switch::Switch};
+use gpui_kit::assets::IconName;
 use std::sync::{Arc, Mutex};
 
 pub fn page(
     snap: &Snapshot,
+    snap_arc: &Arc<Mutex<Snapshot>>,
     slow: &Arc<Mutex<Slow>>,
     cx: &mut Context<BarqApp>,
 ) -> impl IntoElement {
@@ -22,7 +24,9 @@ pub fn page(
     let dolby_avail = snap.dolby_avail;
     let dolby_on = snap.dolby_on;
     let denoise_on = snap.denoise_on;
+    let snap_dolby = snap_arc.clone();
     let slow_dolby = slow.clone();
+    let snap_dn = snap_arc.clone();
     let slow_dn = slow.clone();
 
     // Canonical order first, real ProfileList only.
@@ -44,7 +48,8 @@ pub fn page(
         .gap(px(12.))
         .child(
             panel()
-                .gap(px(14.))
+                .p(px(20.))
+                .gap(px(16.))
                 .child(
                     div()
                         .flex()
@@ -58,10 +63,11 @@ pub fn page(
                             div().when(!dolby_avail || busy, |d| d.opacity(0.45)).child(
                                 Switch::new("av-dolby-sw")
                                     .checked(dolby_on)
-                                    .color(tok::accent())
+                                    .color(tok::accent_fill())
                                     .on_click(cx.listener(move |_, _, _, cx| {
-                                        if dolby_avail && !busy {
-                                            actions::set_dolby(!dolby_on, &slow_dolby);
+                                        if dolby_avail && !is_busy(&slow_dolby) {
+                                            let cur = snap_dolby.lock().unwrap_or_else(|e| e.into_inner()).dolby_on;
+                                            actions::set_dolby(!cur, &snap_dolby, &slow_dolby);
                                             cx.notify();
                                         }
                                     })),
@@ -73,27 +79,24 @@ pub fn page(
                         .flex()
                         .items_center()
                         .gap(px(24.))
-                        // Concentric rings
+                        // Concentric acoustic rings Dolby panel
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(220.))
-                                .h(px(220.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(rings(dolby_on)),
+                                .child(dolby_status_panel(dolby_avail, dolby_on, &snap.dolby_profile)),
                         )
                         // Profile pills
                         .child(
                             div()
-                                .w(px(200.))
+                                .w(px(220.))
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
                                 .when(dolby_avail, |d| {
                                     d.children(shown.iter().map(|k| {
                                         let key = k.clone();
+                                        let sn = snap_arc.clone();
                                         let sl = slow.clone();
                                         let selected = snap.dolby_profile == *k;
                                         let enabled = dolby_on && !busy;
@@ -103,8 +106,10 @@ pub fn page(
                                             selected,
                                             enabled,
                                             cx.listener(move |_, _, _, cx| {
-                                                actions::set_dolby_profile(key.clone(), &sl);
-                                                cx.notify();
+                                                if !is_busy(&sl) && sn.lock().unwrap_or_else(|e| e.into_inner()).dolby_on {
+                                                    actions::set_dolby_profile(key.clone(), &sn, &sl);
+                                                    cx.notify();
+                                                }
                                             }),
                                         )
                                     }))
@@ -112,7 +117,7 @@ pub fn page(
                                 .when(!dolby_avail, |d| {
                                     d.child(
                                         div()
-                                            .text_size(px(12.5))
+                                            .text_size(px(12.))
                                             .text_color(tok::faint())
                                             .child("安装 Dolby DAX 组件后可用"),
                                     )
@@ -124,7 +129,7 @@ pub fn page(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(8.))
                             .child(btn(
                                 "av-open-dolby",
                                 "打开 Dolby Access（个性化调音）",
@@ -134,12 +139,7 @@ pub fn page(
                                     media::open_dolby_access();
                                 },
                             ))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(tok::faint())
-                                    .child("开关/切换会重启 Dolby 服务，声音中断约 2–4 秒"),
-                            ),
+                            .child(help_icon("开关或切换模式会重启 Dolby 服务，声音中断约 2–4 秒。")),
                     )
                 }),
         )
@@ -171,10 +171,11 @@ pub fn page(
                     div().when(busy, |d| d.opacity(0.45)).child(
                         Switch::new("av-denoise-sw")
                             .checked(denoise_on)
-                            .color(tok::accent())
+                            .color(tok::accent_fill())
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                if !busy {
-                                    actions::set_denoise(!denoise_on, &slow_dn);
+                                if !is_busy(&slow_dn) {
+                                    let cur = snap_dn.lock().unwrap_or_else(|e| e.into_inner()).denoise_on;
+                                    actions::set_denoise(!cur, &snap_dn, &slow_dn);
                                     cx.notify();
                                 }
                             })),
@@ -183,34 +184,85 @@ pub fn page(
         )
 }
 
-fn rings(on: bool) -> impl IntoElement {
-    let a = tok::accent();
+fn dolby_status_panel(avail: bool, on: bool, profile: &str) -> impl IntoElement {
+    let active = avail && on;
+    let status_txt = if !avail {
+        "未检测到组件"
+    } else if on {
+        "已启用"
+    } else {
+        "已关闭"
+    };
+    let title_txt = if avail {
+        profile_cn(profile)
+    } else {
+        "不可用"
+    };
     div()
-        .size(px(200.))
-        .rounded_full()
-        .bg(if on { a.alpha(0.08) } else { tok::panel2().alpha(0.25) })
+        .w_full()
+        .bg(tok::inset())
+        .border_1()
+        .border_color(tok::border())
+        .rounded(px(12.))
+        .p(px(20.))
         .flex()
+        .flex_col()
         .items_center()
         .justify_center()
+        .gap(px(12.))
+        // Three restrained concentric acoustic rings
         .child(
             div()
-                .size(px(148.))
+                .size(px(144.))
                 .rounded_full()
-                .bg(if on { a.alpha(0.14) } else { tok::panel2().alpha(0.4) })
+                .bg(if active { tok::accent().alpha(0.06) } else { tok::panel().alpha(0.5) })
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .size(px(96.))
+                        .size(px(104.))
                         .rounded_full()
-                        .bg(if on { a } else { tok::panel2() })
+                        .bg(if active { tok::accent().alpha(0.12) } else { tok::panel2().alpha(0.5) })
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(32.))
-                        .text_color(if on { rgb(0x06202f).into() } else { tok::muted() })
-                        .child("♪"),
+                        .child(
+                            div()
+                                .size(px(64.))
+                                .rounded_full()
+                                .bg(if active { tok::accent_dim() } else { tok::panel2() })
+                                .border_1()
+                                .border_color(if active { tok::accent() } else { tok::border() })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(IconName::Volume2)
+                                        .size(px(24.))
+                                        .text_color(if active { tok::accent() } else { tok::muted() }),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tok::text())
+                        .child(title_txt),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(if active { tok::accent() } else { tok::muted() })
+                        .child(status_txt),
                 ),
         )
 }

@@ -16,6 +16,8 @@ pub struct HwInfo {
     pub gpu_spec: String,
     pub wifi: String,
     pub wifi_spec: String,
+    pub eth: String,
+    pub eth_spec: String,
     pub machine: String,
     pub bios: String,
     pub ready: bool,
@@ -32,7 +34,8 @@ pub struct BattInfo {
 static HW: Mutex<HwInfo> = Mutex::new(HwInfo {
     cpu: String::new(), cpu_spec: String::new(), mem_model: String::new(), mem_spec: String::new(),
     disks: Vec::new(), gpu: String::new(), gpu_spec: String::new(), wifi: String::new(),
-    wifi_spec: String::new(), machine: String::new(), bios: String::new(), ready: false,
+    wifi_spec: String::new(), eth: String::new(), eth_spec: String::new(), machine: String::new(),
+    bios: String::new(), ready: false,
 });
 static BATT: Mutex<BattInfo> = Mutex::new(BattInfo {
     model: String::new(), full_mwh: None, design_mwh: None, cycles: None,
@@ -47,7 +50,7 @@ pub fn battery() -> BattInfo {
 
 fn cache_path() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
-    let dir = std::path::Path::new(&base).join("ThinkBookLite");
+    let dir = std::path::Path::new(&base).join("Barq");
     let _ = std::fs::create_dir_all(&dir);
     dir.join("hwinfo.txt")
 }
@@ -84,6 +87,12 @@ fn parse(s: &str) -> HwInfo {
             "gpu_spec" => h.gpu_spec = v.replace("driver ", "驱动 "),
             "wifi" => h.wifi = v,
             "wifi_spec" => h.wifi_spec = v,
+            "eth" => h.eth = v,
+            "eth_spec" => h.eth_spec = match v.as_str() {
+                "connected" => "有线网卡 · 已连接".into(),
+                "disconnected" => "有线网卡 · 未连接".into(),
+                _ => v,
+            },
             "machine" => h.machine = v,
             "bios" => h.bios = v,
             _ => {}
@@ -116,6 +125,8 @@ Get-CimInstance Win32_VideoController|Where-Object{$_.Name -notmatch 'Virtual'}|
 }
 $w=Get-CimInstance Win32_NetworkAdapter|Where-Object{$_.PhysicalAdapter -and $_.Name -match 'Wi-Fi|Wireless'}|Select-Object -First 1
 if($w){"wifi=$($w.Name.Trim())";"wifi_spec=WLAN"}
+$e=Get-CimInstance Win32_NetworkAdapter|Where-Object{$_.PhysicalAdapter -and $_.Name -notmatch 'Wi-Fi|Wireless|Virtual|Bluetooth|Loopback|Wintun|TAP|Tailscale'}|Select-Object -First 1
+if($e){"eth=$($e.Name.Trim())";"eth_spec=$(if($e.NetConnectionStatus -eq 2){'connected'}elseif($e.NetConnectionStatus -eq 7){'disconnected'}else{'Ethernet'})"}
 $cs=Get-CimInstance Win32_ComputerSystem
 "machine=$($cs.SystemFamily) ($($cs.Model))"
 $b=Get-CimInstance Win32_BIOS
@@ -147,11 +158,33 @@ $ErrorActionPreference='SilentlyContinue'
 $b=Get-CimInstance Win32_Battery|Select-Object -First 1
 "model=$($b.Name)"
 $f=Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity|Select-Object -First 1
-"full=$($f.FullChargedCapacity)"
+$full=$f.FullChargedCapacity
 $c=Get-CimInstance -Namespace root/wmi -ClassName BatteryCycleCount|Select-Object -First 1
-"cycles=$($c.CycleCount)"
-$d=Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData|Select-Object -First 1
-"design=$($d.DesignedCapacity)"
+$cycles=$c.CycleCount
+# Get-WmiObject succeeds on ThinkBook where Get-CimInstance BatteryStaticData throws 0x80041001.
+$dw=Get-WmiObject -Namespace root\wmi -Class BatteryStaticData|Select-Object -First 1
+$design=$dw.DesignedCapacity
+if(-not $design -or $design -le 0){
+  $d=Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData|Select-Object -First 1
+  if($d -and $d.DesignedCapacity -gt 0){$design=$d.DesignedCapacity}
+}
+if((-not $design -or $design -le 0) -or (-not $full -or $full -le 0)){
+  $tmp=Join-Path $env:TEMP ("barq-br-{0}.xml" -f $PID)
+  & powercfg /batteryreport /xml /output $tmp | Out-Null
+  if(Test-Path $tmp){
+    [xml]$x=Get-Content $tmp -Raw
+    $bat=$x.BatteryReport.Batteries.Battery|Select-Object -First 1
+    if($bat){
+      if((-not $design -or $design -le 0) -and $bat.DesignCapacity){$design=[int]$bat.DesignCapacity}
+      if((-not $full -or $full -le 0) -and $bat.FullChargeCapacity){$full=[int]$bat.FullChargeCapacity}
+      if(($null -eq $cycles) -and $bat.CycleCount){$cycles=[int]$bat.CycleCount}
+    }
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+  }
+}
+"full=$full"
+"cycles=$cycles"
+"design=$design"
 "#;
 
 /// Slow refresh (sampler calls every ~5 min).

@@ -70,13 +70,12 @@ pub(crate) fn need_admin(args: &[String]) {
     }
 }
 
-/// Elevate race gate: the non-admin process exits right after spawning the
-/// elevated one, so the single-instance mutex may still be held for a moment
-/// when the new instance starts. Probe the mutex with short retries before
-/// tray::instance_running() decides; a probe that acquires the mutex proves
-/// the previous owner is gone. The probe handle is closed immediately so the
-/// lifetime mutex in tray.rs can still be taken afterwards.
-pub(crate) fn wait_single_instance() {
+/// Elevate race gate: only waits when explicitly relaunched from elevate()
+/// (`--from-elevate`); normal duplicate launches exit immediately with 0ms wait.
+pub(crate) fn wait_single_instance(from_elevate: bool) {
+    if !from_elevate {
+        return;
+    }
     const ERROR_ALREADY_EXISTS: u32 = 183;
     #[link(name = "kernel32")]
     extern "system" {
@@ -87,7 +86,7 @@ pub(crate) fn wait_single_instance() {
             CreateMutexW(
                 std::ptr::null_mut(),
                 1,
-                wide("Local\\ThinkBookLiteSingleInstance").as_ptr(),
+                wide("Local\\BarqSingleInstance").as_ptr(),
             )
         };
         if h.is_null() {
@@ -98,7 +97,7 @@ pub(crate) fn wait_single_instance() {
             return;
         }
         unsafe { ffi::CloseHandle(h) };
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 
@@ -114,7 +113,7 @@ pub(crate) fn shutdown_tray_window() {
         fn PostMessageW(hwnd: HANDLE, msg: u32, w: usize, l: isize) -> i32;
     }
     unsafe {
-        let h = FindWindowW(wide("TBLiteTray").as_ptr(), std::ptr::null());
+        let h = FindWindowW(wide("BarqTray").as_ptr(), std::ptr::null());
         if !h.is_null() {
             PostMessageW(h, WM_CLOSE, 0, 0);
         }
@@ -123,12 +122,54 @@ pub(crate) fn shutdown_tray_window() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = args.first().map(|s| s.as_str()).unwrap_or("tray");
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("launch");
     let rest = args.get(1..).unwrap_or(&[]);
 
     match cmd {
         "status" => cmd_status(),
-        "tray" => barq::run(),
+        "launch" => {
+            let from_elevate = rest.iter().any(|a| a == "--from-elevate");
+            wait_single_instance(from_elevate);
+            if tray::wake_existing_daemon() {
+                return;
+            }
+            // Spawn headless daemon as the sole mutex owner, and let it open
+            // the UI window so duplicate launches never race or kill the daemon.
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).args(["tray", "--open-ui"]).spawn();
+            }
+        }
+        "tray" => {
+            let from_elevate = rest.iter().any(|a| a == "--from-elevate");
+            let open_ui = rest.iter().any(|a| a == "--open-ui");
+            wait_single_instance(from_elevate);
+            tray::run_daemon(open_ui);
+        }
+        "ui" => {
+            let mut entry = barq::UiEntry::Main(0);
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--page" => {
+                        if let Some(p) = rest.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                            entry = barq::UiEntry::Main(p.min(tray::pages::SETTINGS));
+                            i += 1;
+                        }
+                    }
+                    "--flyout" => entry = barq::UiEntry::Flyout,
+                    "--osd" => {
+                        let t = rest.get(i + 1).cloned().unwrap_or_default();
+                        let s = rest.get(i + 2).cloned().unwrap_or_default();
+                        let g = rest.get(i + 3).cloned().unwrap_or_default();
+                        entry = barq::UiEntry::Osd(t, s, g);
+                        i += 3;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            barq::run_ui(entry);
+        }
         "perf" => { need_admin(&args); cmd_perf(rest.first().map(|s| s.as_str()).unwrap_or("")); }
         "battery" => { need_admin(&args); cmd_battery(rest.first().map(|s| s.as_str()).unwrap_or("")); }
         "usb" => { need_admin(&args); cmd_usb(rest.first().map(|s| s.as_str()).unwrap_or("")); }
@@ -145,8 +186,8 @@ fn main() {
 }
 
 fn usage() {
-    println!("thinkbook-lite — 轻量 ThinkBook 控制工具（不依赖联想电脑管家）");
-    println!("用法: thinkbook-lite <命令> [参数]");
+    println!("barq — 轻量 ThinkBook 控制工具（不依赖联想电脑管家）");
+    println!("用法: barq <命令> [参数]");
     println!("  status                 查看性能/电池/USB/开盖开机状态");
     println!("  tray                   启动图形界面(默认)");
     println!("  perf <intelligent|saving|performance|geek>  切换性能模式");

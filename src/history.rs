@@ -13,7 +13,7 @@ fn now() -> u64 {
 
 fn path() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
-    let dir = std::path::Path::new(&base).join("ThinkBookLite");
+    let dir = std::path::Path::new(&base).join("Barq");
     let _ = std::fs::create_dir_all(&dir);
     dir.join("battery.hist")
 }

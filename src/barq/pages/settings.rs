@@ -9,11 +9,14 @@ use crate::events::{self, Level};
 use crate::settings;
 use crate::tray::{self, pages::*};
 use gpui_kit::{
-    Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px,
+    Animation, AnimationExt as _, Context, FontWeight, IntoElement, ParentElement, SharedString,
+    Styled, div, ease_out_quint, prelude::*, px,
 };
 use gpui_kit::component::switch::Switch;
+use gpui_kit::assets::IconName;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const GROUPS: [&str; 6] = ["通用", "外观", "托盘与组件", "采样与数据", "通知", "关于"];
 
@@ -38,9 +41,10 @@ pub fn page(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(ghost_btn(
+                .child(ghost_icon_btn(
                     "set-back",
-                    "‹",
+                    IconName::ChevronLeft,
+                    "",
                     cx.listener(|_, _, _, cx| {
                         tray::PAGE.store(OVERVIEW, Ordering::Relaxed);
                         cx.notify();
@@ -52,11 +56,11 @@ pub fn page(
             div()
                 .flex()
                 .items_start()
-                .gap(px(18.))
+                .gap(px(20.))
                 // Left sub-nav
                 .child(
                     div()
-                        .w(px(156.))
+                        .w(px(160.))
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -73,7 +77,7 @@ pub fn page(
                                 .when(selected, |d| {
                                     d.bg(tok::accent_dim())
                                         .text_color(tok::accent())
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_weight(FontWeight::MEDIUM)
                                 })
                                 .when(!selected, |d| {
                                     d.text_color(tok::muted())
@@ -91,25 +95,37 @@ pub fn page(
                     div()
                         .flex_1()
                         .min_w(px(300.))
-                        .max_w(px(660.))
+                        .max_w(px(760.))
                         .flex()
                         .flex_col()
                         .gap(px(12.))
-                        .child(match group {
-                            0 => general(slow, cx).into_any_element(),
-                            1 => appearance(cx).into_any_element(),
-                            2 => tray_group(cx).into_any_element(),
-                            3 => sampling(cx).into_any_element(),
-                            4 => notify(cx).into_any_element(),
-                            _ => about(snap).into_any_element(),
-                        }),
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.))
+                                .child(match group {
+                                    0 => general(slow, cx).into_any_element(),
+                                    1 => appearance(cx).into_any_element(),
+                                    2 => tray_group(cx).into_any_element(),
+                                    3 => sampling(cx).into_any_element(),
+                                    4 => notify(cx).into_any_element(),
+                                    _ => about(snap).into_any_element(),
+                                })
+                                .with_animation(
+                                    SharedString::from(format!("set-group-{group}")),
+                                    Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                                    |el, d| el.opacity(d).mt(px((1.0 - d) * 6.0)),
+                                ),
+                        ),
                 ),
         )
 }
 
 fn group_heading(title: &str) -> impl IntoElement {
     div()
-        .text_size(px(15.5))
+        .text_size(px(16.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(tok::text())
         .child(title.to_string())
@@ -133,9 +149,9 @@ fn general(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> impl IntoEleme
                     Some("登录后自动启动 daemon（托盘常驻），不打开主窗口。写入 HKCU Run。"),
                     Switch::new("set-autostart")
                         .checked(auto_on)
-                        .color(tok::accent())
+                        .color(tok::accent_fill())
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            let next = !auto_on;
+                            let next = !autostart_enabled();
                             match autostart_set(next) {
                                 Ok(()) => {
                                     settings::set_bool("autostart", next);
@@ -164,10 +180,27 @@ fn general(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> impl IntoEleme
                 ))
                 .child(row(
                     true,
+                    "快捷键",
+                    Some("窗口内快捷键直接生效；暂不注册全局钩子以免与其它工具冲突。"),
+                    row_val("1/2/3 模式 · Ctrl+K 命令 · Ctrl+, 设置"),
+                ))
+                .child(row(
+                    true,
+                    "语言",
+                    Some("当前构建仅内置简体中文。"),
+                    row_val("简体中文"),
+                ))
+                .child(row(
+                    true,
                     "管理员模式",
                     Some("提权后重启进程，全部驱动/UEFI 写操作可用。"),
                     if is_admin() {
-                        row_val("已提权").into_any_element()
+                        div()
+                            .font(crate::barq::theme::mono_font())
+                            .text_size(px(12.))
+                            .text_color(tok::green())
+                            .child("已提权")
+                            .into_any_element()
                     } else {
                         btn(
                             "set-elevate",
@@ -192,6 +225,9 @@ fn appearance(cx: &mut Context<BarqApp>) -> impl IntoElement {
         "light" => 1,
         _ => 2,
     };
+    let cur_accent = crate::barq::theme::accent_idx();
+    let is_dark = crate::barq::theme::is_dark();
+    let mica_on = settings::get_bool("mica", false);
     let anim_on = settings::get_bool("anim", true);
     div()
         .flex()
@@ -203,12 +239,63 @@ fn appearance(cx: &mut Context<BarqApp>) -> impl IntoElement {
                 .child(row(
                     false,
                     "主题",
-                    Some("深色为默认与定稿基准；GPUI 版浅色主题将在后续迭代接入。"),
-                    seg("set-theme-seg", &["跟随系统", "浅色", "深色"], theme_idx, cx, |i, _| {
+                    Some("深色为默认与定稿基准；浅色采用灰蓝压暗调。跟随系统随 Windows 应用模式自动切换。"),
+                    seg("set-theme-seg", &["跟随系统", "浅色", "深色"], theme_idx, cx, |i, cx| {
                         let v = ["system", "light", "dark"][i];
                         settings::set("theme", v);
                         log_setting("theme", v);
+                        crate::barq::theme::apply_theme(cx);
+                        cx.notify();
                     }),
+                ))
+                .child(row(
+                    true,
+                    "强调色",
+                    Some("应用于选中态、主按钮与主图表曲线。"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .children(crate::barq::theme::ACCENTS.iter().enumerate().map(|(i, (name, dark_hex, light_hex, _))| {
+                            let hex = if is_dark { *dark_hex } else { *light_hex };
+                            let selected = i == cur_accent;
+                            div()
+                                .id(SharedString::from(format!("accent-{i}")))
+                                .size(px(22.))
+                                .rounded_full()
+                                .bg(gpui_kit::rgb(hex))
+                                .border_2()
+                                .border_color(if selected { tok::text() } else { tok::panel() })
+                                .cursor_pointer()
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(*name).build(window, cx)
+                                })
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    settings::set_u64("accent", i as u64);
+                                    log_setting("accent", name);
+                                    crate::barq::theme::apply_theme(cx);
+                                    cx.notify();
+                                }))
+                        })),
+                ))
+                .child(row(
+                    true,
+                    "Mica 材质",
+                    Some("Windows 11 窗口背景材质（重开窗口后完全生效）。"),
+                    Switch::new("set-mica-sw")
+                        .checked(mica_on)
+                        .color(tok::accent_fill())
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            let next = !settings::get_bool("mica", false);
+                            settings::set_bool("mica", next);
+                            log_setting("mica", if next { "on" } else { "off" });
+                            window.set_background_appearance(if next {
+                                gpui_kit::WindowBackgroundAppearance::MicaBackdrop
+                            } else {
+                                gpui_kit::WindowBackgroundAppearance::Opaque
+                            });
+                            cx.notify();
+                        })),
                 ))
                 .child(row(
                     true,
@@ -216,11 +303,12 @@ fn appearance(cx: &mut Context<BarqApp>) -> impl IntoElement {
                     Some("关闭后图表按采样间隔阶梯刷新。系统关闭动画效果时自动关闭。"),
                     Switch::new("set-anim-sw")
                         .checked(anim_on)
-                        .color(tok::accent())
+                        .color(tok::accent_fill())
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            let next = !anim_on;
+                            let next = !settings::get_bool("anim", true);
                             settings::set_bool("anim", next);
                             log_setting("anim", if next { "on" } else { "off" });
+                            cx.set_reduce_motion(!next);
                             cx.notify();
                         })),
                 )),
@@ -242,9 +330,9 @@ fn tray_group(cx: &mut Context<BarqApp>) -> impl IntoElement {
                     Some("左键托盘图标弹出快捷面板；失焦自动收起。"),
                     Switch::new("set-flyout-sw")
                         .checked(flyout_on)
-                        .color(tok::accent())
+                        .color(tok::accent_fill())
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            let next = !flyout_on;
+                            let next = !settings::get_bool("flyout", true);
                             settings::set_bool("flyout", next);
                             log_setting("flyout", if next { "on" } else { "off" });
                             cx.notify();
@@ -324,9 +412,9 @@ fn notify(cx: &mut Context<BarqApp>) -> impl IntoElement {
                     Some("Fn+Q / 托盘 / UI 切换模式时短暂显示约 1.5s。"),
                     Switch::new("set-osd-sw")
                         .checked(osd_on)
-                        .color(tok::accent())
+                        .color(tok::accent_fill())
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            let next = !osd_on;
+                            let next = !settings::get_bool("osd", true);
                             settings::set_bool("osd", next);
                             log_setting("osd", if next { "on" } else { "off" });
                             cx.notify();
@@ -338,9 +426,9 @@ fn notify(cx: &mut Context<BarqApp>) -> impl IntoElement {
                     Some("仅持续超限时提醒（OSD + 日志），单次尖峰不打扰。"),
                     Switch::new("set-alerts-sw")
                         .checked(alerts_on)
-                        .color(tok::accent())
+                        .color(tok::accent_fill())
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            let next = !alerts_on;
+                            let next = !settings::get_bool("alerts", true);
                             settings::set_bool("alerts", next);
                             log_setting("alerts", if next { "on" } else { "off" });
                             cx.notify();
@@ -396,8 +484,8 @@ fn about(snap: &Snapshot) -> impl IntoElement {
                 .child(row(
                     true,
                     "daemon",
-                    Some("当前为单进程形态：daemon 线程与 UI 同进程；状态栏显示真实 PID。"),
-                    row_val(&format!("running · pid {}", std::process::id())),
+                    Some("daemon 与 UI 分进程运行；关闭主窗口仅退出 UI，daemon 保持低内存常驻。"),
+                    row_val(&format!("running · pid {}", tray::daemon_pid())),
                 ))
                 .child(row(true, "传感器", None, row_val(sensor_state)))
                 .child(row(
@@ -423,9 +511,24 @@ fn about(snap: &Snapshot) -> impl IntoElement {
 // ---- autostart via HKCU Run (real effect, verifiable) ----
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VAL: &str = "ThinkBookLite";
+const RUN_VAL: &str = "Barq";
+
+static AUTOSTART_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+const AUTOSTART_TTL: Duration = Duration::from_secs(2);
 
 fn autostart_enabled() -> bool {
+    let mut g = AUTOSTART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, val)) = *g {
+        if at.elapsed() < AUTOSTART_TTL {
+            return val;
+        }
+    }
+    let val = query_autostart_enabled();
+    *g = Some((Instant::now(), val));
+    val
+}
+
+fn query_autostart_enabled() -> bool {
     use crate::ffi::*;
     unsafe {
         let mut key: HANDLE = std::ptr::null_mut();
@@ -464,6 +567,11 @@ fn autostart_set(on: bool) -> Result<(), String> {
             if r == 2 { 0 } else { r }
         };
         RegCloseKey(key);
-        if r == 0 { Ok(()) } else { Err(format!("写入失败 err={r}")) }
+        if r == 0 {
+            *AUTOSTART_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), on));
+            Ok(())
+        } else {
+            Err(format!("写入失败 err={r}"))
+        }
     }
 }

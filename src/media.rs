@@ -1,5 +1,7 @@
 //! Audio & display features backed by system components (Dolby APO / Intel driver).
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 
 fn svc_ctl(name: &str, start: bool) -> bool {
@@ -46,8 +48,44 @@ fn svc_ctl(name: &str, start: bool) -> bool {
 const DAX_RUNTIME: &str = r"C:\ProgramData\Dolby\DAX3\Runtime.xml";
 const DAX_SERVICE: &str = "DolbyDAXAPI";
 
+#[derive(Clone, Default)]
+pub struct DolbyState {
+    pub avail: bool,
+    pub enabled: bool,
+    pub profile: String,
+    pub profiles: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileSig {
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
+static DAX_CACHE: Mutex<Option<(FileSig, DolbyState)>> = Mutex::new(None);
+
+fn dax_sig() -> Option<FileSig> {
+    let m = std::fs::metadata(DAX_RUNTIME).ok()?;
+    Some(FileSig { mtime: m.modified().ok(), len: m.len() })
+}
+
 fn dax_read() -> Option<String> {
     std::fs::read_to_string(DAX_RUNTIME).ok()
+}
+
+fn parse_profiles(x: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = x;
+    while let Some(p) = rest.find("<ProfileItem Name=\"") {
+        rest = &rest[p + 19..];
+        if let Some(e) = rest.find('"') {
+            out.push(rest[..e].to_string());
+            rest = &rest[e..];
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// Extract the `value` attribute of the first `<tag ...>` occurrence.
@@ -63,48 +101,51 @@ fn xml_attr_value(xml: &str, tag: &str) -> Option<String> {
     Some(vrest[..vend].to_string())
 }
 
-pub fn dolby_available() -> bool {
-    let parseable = dax_read()
-        .map(|x| x.contains("<ns>") && x.contains("SelectedMainProfile"))
+/// Cached Dolby runtime snapshot keyed by Runtime.xml (mtime, len).
+/// Replaces 3 full disk reads + parses per sampler tick with 1 stat call.
+pub fn dolby_state() -> DolbyState {
+    let Some(sig) = dax_sig() else {
+        *DAX_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return DolbyState::default();
+    };
+    {
+        let g = DAX_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_sig, st)) = g.as_ref() {
+            if *cached_sig == sig {
+                return st.clone();
+            }
+        }
+    }
+    let Some(x) = dax_read() else {
+        return DolbyState::default();
+    };
+    let ns = x.find("<ns>");
+    let parseable = ns.is_some() && x.contains("SelectedMainProfile");
+    let avail = parseable && svc_state(DAX_SERVICE) != "unknown";
+    let enabled = ns
+        .and_then(|i| xml_attr_value(&x[i..], "internal_speaker"))
+        .map(|v| v == "true")
         .unwrap_or(false);
-    parseable && svc_state(DAX_SERVICE) != "unknown"
+    let profile = xml_attr_value(&x, "SelectedMainProfile").unwrap_or_default();
+    let profiles = if avail { parse_profiles(&x) } else { Vec::new() };
+    let st = DolbyState { avail, enabled, profile, profiles };
+    *DAX_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((sig, st.clone()));
+    st
+}
+
+pub fn dolby_available() -> bool {
+    dolby_state().avail
 }
 
 /// True when DAX processing is enabled for the internal speakers
 /// (Runtime.xml ns/internal_speaker — the switch the service actually honors).
 pub fn dolby_enabled() -> bool {
-    dax_read()
-        .and_then(|x| {
-            let ns = x.find("<ns>")?;
-            xml_attr_value(&x[ns..], "internal_speaker")
-        })
-        .map(|v| v == "true")
-        .unwrap_or(false)
-}
-
-/// Currently selected main profile as stored by the DAX service
-/// (e.g. "movie" / "music" / "game" / "personalize").
-pub fn dolby_profile() -> String {
-    dax_read()
-        .and_then(|x| xml_attr_value(&x, "SelectedMainProfile"))
-        .unwrap_or_default()
+    dolby_state().enabled
 }
 
 /// Profile names actually present in the service's ProfileList.
 pub fn dolby_profiles() -> Vec<String> {
-    let Some(x) = dax_read() else { return Vec::new() };
-    let mut out = Vec::new();
-    let mut rest = x.as_str();
-    while let Some(p) = rest.find("<ProfileItem Name=\"") {
-        rest = &rest[p + 19..];
-        if let Some(e) = rest.find('"') {
-            out.push(rest[..e].to_string());
-            rest = &rest[e..];
-        } else {
-            break;
-        }
-    }
-    out
+    dolby_state().profiles
 }
 
 fn svc_state(name: &str) -> String {
@@ -162,6 +203,7 @@ fn dax_edit<F: FnOnce(&str) -> Result<String, String>>(edit: F) -> Result<(), St
     }
     sc("start");
     let running = svc_wait(DAX_SERVICE, "running", 8000);
+    *DAX_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     match result {
         Err(e) => Err(e),
         Ok(()) if !running => Err("Dolby 服务未能恢复运行，请检查服务状态".into()),
@@ -208,15 +250,40 @@ pub fn open_dolby_access() {
 // ---- Intel Video Super Resolution ----
 
 fn intel_class_key() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let base = r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    // scan 0000..000F: adapters at index >= 0008 were missed before (#9-20)
+    use crate::ffi::{
+        HANDLE, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW, wide,
+    };
+    const BASE: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    // Direct registry read avoids spawning up to 16 reg.exe subprocesses at startup.
     for i in 0u32..0x10 {
-        let sub = format!("{base}\\{i:04x}");
-        let out = Command::new("reg").args(["query", &sub, "/v", "DriverDesc"]).creation_flags(0x0800_0000).output();
-        if let Ok(o) = out {
-            let s = String::from_utf8_lossy(&o.stdout);
-            if s.contains("Intel") && s.contains("Graphics") { return Some(sub); }
+        let sub = format!("{BASE}\\{i:04x}");
+        unsafe {
+            let mut key: HANDLE = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(&sub).as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                continue;
+            }
+            let mut ty: u32 = 0;
+            let mut buf = [0u8; 512];
+            let mut size = buf.len() as u32;
+            let r = RegQueryValueExW(
+                key,
+                wide("DriverDesc").as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut size,
+            );
+            RegCloseKey(key);
+            if r == 0 && (ty == 1 || ty == 2) {
+                let u: Vec<u16> = buf[..(size as usize & !1)]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let s = String::from_utf16_lossy(&u);
+                if s.contains("Intel") && s.contains("Graphics") {
+                    return Some(sub);
+                }
+            }
         }
     }
     None

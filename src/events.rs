@@ -3,7 +3,7 @@
 //! memory (right rail), append-only file on disk (settings → 关于 can open it).
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Level {
@@ -23,12 +23,47 @@ pub struct Event {
     pub msg: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileSig {
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
 const CAP: usize = 400;
-static LOG: Mutex<Option<VecDeque<Event>>> = Mutex::new(None);
+const MTIME_TTL: Duration = Duration::from_millis(400);
+static LOG: Mutex<Option<(FileSig, Instant, VecDeque<Event>)>> = Mutex::new(None);
+
+fn file_sig() -> FileSig {
+    match std::fs::metadata(path()) {
+        Ok(m) => FileSig { mtime: m.modified().ok(), len: m.len() },
+        Err(_) => FileSig { mtime: None, len: 0 },
+    }
+}
+
+fn sync_if_stale(g: &mut Option<(FileSig, Instant, VecDeque<Event>)>, force: bool) -> &mut VecDeque<Event> {
+    let need_check = force || g.as_ref().map_or(true, |(_, at, _)| at.elapsed() >= MTIME_TTL);
+    if need_check {
+        let sig = file_sig();
+        let now = Instant::now();
+        match g.as_mut() {
+            Some(entry) => {
+                if entry.0 != sig {
+                    entry.0 = sig;
+                    entry.2 = read_tail();
+                }
+                entry.1 = now;
+            }
+            None => {
+                *g = Some((sig, now, read_tail()));
+            }
+        }
+    }
+    &mut g.as_mut().unwrap().2
+}
 
 fn path() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
-    let dir = std::path::Path::new(&base).join("ThinkBookLite");
+    let dir = std::path::Path::new(&base).join("Barq");
     let _ = std::fs::create_dir_all(&dir);
     dir.join("events.log")
 }
@@ -57,12 +92,7 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Load the tail of the persisted log at startup (best effort).
-pub fn load() {
-    let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_some() {
-        return;
-    }
+fn read_tail() -> VecDeque<Event> {
     let mut dq: VecDeque<Event> = VecDeque::new();
     if let Ok(bytes) = std::fs::read(path()) {
         // strict UTF-8: legacy GBK lines (pre-fix builds) fail the decode;
@@ -87,42 +117,76 @@ pub fn load() {
             dq.push_front(Event { ts, level: parse_level(lv), source, msg: msg.to_string() });
         }
     }
-    *g = Some(dq);
+    dq
+}
+
+/// Load the tail of the persisted log at startup (best effort).
+pub fn load() {
+    let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_some() {
+        return;
+    }
+    let sig = file_sig();
+    *g = Some((sig, Instant::now(), read_tail()));
 }
 
 pub fn log(level: Level, source: &'static str, msg: impl Into<String>) {
     let msg = msg.into();
     let ts = now();
+    let p = path();
+    let mut rotated: Option<String> = None;
     {
         let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
-        let dq = g.get_or_insert_with(VecDeque::new);
+        let sig = file_sig();
+        let now = Instant::now();
+        let entry = g.get_or_insert_with(|| (sig, now, read_tail()));
+        if entry.0 != sig {
+            entry.2 = read_tail();
+        }
+        entry.1 = now;
+        let dq = &mut entry.2;
         if dq.len() >= CAP {
             dq.pop_front();
         }
         dq.push_back(Event { ts, level, source, msg: msg.clone() });
-    }
-    // append to disk; rotate by rewriting the in-memory tail when too large
-    let p = path();
-    let too_big = std::fs::metadata(&p).map(|m| m.len() > 512 * 1024).unwrap_or(false);
-    if too_big {
-        let g = LOG.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dq) = g.as_ref() {
-            let s: String = dq
-                .iter()
-                .map(|e| format!("{}|{}|{}|{}\n", e.ts, level_tag(e.level), e.source, e.msg))
-                .collect();
-            let _ = std::fs::write(&p, s);
+        if sig.len > 512 * 1024 {
+            rotated = Some(
+                dq.iter()
+                    .map(|e| format!("{}|{}|{}|{}\n", e.ts, level_tag(e.level), e.source, e.msg))
+                    .collect(),
+            );
         }
+    }
+    if let Some(s) = rotated {
+        let _ = std::fs::write(&p, s);
     } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
         use std::io::Write;
         let _ = writeln!(f, "{}|{}|{}|{}", ts, level_tag(level), source, msg);
     }
+    if let Some(entry) = LOG.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        entry.0 = file_sig();
+        entry.1 = Instant::now();
+    }
 }
 
-/// Newest-last copy for the UI (right rail renders the tail).
-pub fn recent() -> Vec<Event> {
-    let g = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref().map(|dq| dq.iter().cloned().collect()).unwrap_or_default()
+/// Newest-first limited slice for the right rail; avoids cloning all 400 events.
+pub fn recent_rev(limit: usize) -> Vec<Event> {
+    let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    sync_if_stale(&mut g, false).iter().rev().take(limit).cloned().collect()
+}
+
+/// True if a transition to `mode` was logged (from any source: ui/Fn+Q/policy)
+/// within the last `within_secs` seconds. Bypasses mtime TTL and compares
+/// (mtime, len) so daemon + UI never double-log the same external transition.
+pub fn recently_logged_mode(mode: &str, within_secs: u64) -> bool {
+    let needle = format!("→ {mode}");
+    let cutoff = now().saturating_sub(within_secs);
+    let mut g = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    sync_if_stale(&mut g, true)
+        .iter()
+        .rev()
+        .take(16)
+        .any(|e| e.ts >= cutoff && e.msg.contains(&needle))
 }
 
 pub fn log_path() -> std::path::PathBuf {

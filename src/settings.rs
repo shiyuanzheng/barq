@@ -1,19 +1,21 @@
-//! App settings persisted at %LOCALAPPDATA%\ThinkBookLite\settings.ini (simple key=value).
+//! App settings persisted at %LOCALAPPDATA%\Barq\settings.ini (simple key=value).
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 fn path() -> std::path::PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
-    std::path::Path::new(&base).join("ThinkBookLite").join("settings.ini")
+    std::path::Path::new(&base).join("Barq").join("settings.ini")
 }
 
 struct Cache {
     map: HashMap<String, String>,
     mtime: Option<SystemTime>,
+    last_check: Instant,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+const MTIME_TTL: Duration = Duration::from_millis(400);
 
 fn file_mtime() -> Option<SystemTime> {
     std::fs::metadata(path()).ok().and_then(|m| m.modified().ok())
@@ -31,12 +33,21 @@ fn load() -> HashMap<String, String> {
     m
 }
 
-// mtime 变化即整体失效重读：提权 CLI 等外部进程写完 settings.ini 后，本进程能立刻看到。
+// mtime 变化即整体失效重读（400ms 节流避免渲染帧频繁触发 NTFS metadata 查询）：
+// 提权 CLI 等外部进程写完 settings.ini 后，本进程很快就能看到。
 fn ensure_loaded(g: &mut Option<Cache>) -> &mut Cache {
+    if let Some(c) = g.as_ref() {
+        if c.last_check.elapsed() < MTIME_TTL {
+            return g.as_mut().unwrap();
+        }
+    }
     let cur = file_mtime();
+    let now = Instant::now();
     if g.as_ref().map_or(true, |c| c.mtime != cur) {
         let map = load();
-        *g = Some(Cache { map, mtime: cur });
+        *g = Some(Cache { map, mtime: cur, last_check: now });
+    } else if let Some(c) = g.as_mut() {
+        c.last_check = now;
     }
     g.as_mut().unwrap()
 }
@@ -52,7 +63,7 @@ fn save(m: &HashMap<String, String>) {
     let ok = std::fs::write(&tmp, &s).is_ok() && std::fs::rename(&tmp, &p).is_ok();
     if !ok {
         let _ = std::fs::remove_file(&tmp);
-        eprintln!("thinkbook-lite: failed to save settings to {}", p.display());
+        eprintln!("barq: failed to save settings to {}", p.display());
     }
 }
 
@@ -67,6 +78,7 @@ pub fn set(key: &str, val: &str) {
     cache.map.insert(key.to_string(), val.to_string());
     save(&cache.map);
     cache.mtime = file_mtime();
+    cache.last_check = Instant::now();
 }
 
 pub fn get_bool(key: &str, default: bool) -> bool {

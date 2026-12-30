@@ -4,13 +4,14 @@
 use crate::barq::actions;
 use crate::barq::overview;
 use crate::barq::state::*;
-use crate::barq::theme::{mono_font, tok};
+use crate::barq::theme::{self, mono_font, tok};
 use crate::barq::widgets::*;
 use crate::barq::BarqApp;
 use crate::events::{self, Level};
 use crate::settings;
 use gpui_kit::{
-    Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px,
+    AnimationExt as _, Bounds, Context, FontWeight, IntoElement, ParentElement, PathBuilder,
+    SpringAnimation, Styled, canvas, div, point, prelude::*, px,
 };
 use gpui_kit::component::switch::Switch;
 use std::sync::{Arc, Mutex};
@@ -71,6 +72,7 @@ pub fn page(
         "always" => 2,
         _ => 0,
     };
+    let snap_usb = snap_arc.clone();
     let slow_usb = slow.clone();
     let usb_enabled = !busy && snap.usb != "?";
 
@@ -80,81 +82,44 @@ pub fn page(
         .gap(px(12.))
         .child(
             panel()
-                .gap(px(14.))
+                .p(px(20.))
+                .gap(px(16.))
+                .child(page_title_tip(
+                    "性能切换",
+                    "Fn+Q 快速切换",
+                    Some("与键盘 Fn+Q 双向同步；切换后 OSD 短暂提示。功耗上限为传感器实测值，读不到显示 —。"),
+                ))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .child(page_title("性能切换", "Fn+Q 快速切换"))
-                        .child(help_icon("与键盘 Fn+Q 双向同步；切换后 OSD 短暂提示。功耗上限为传感器实测值，读不到显示 —。")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(20.))
-                        // Left: visual tri-zone meter
+                        .gap(px(24.))
+                        // Left: semicircular instrument gauge
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(220.))
+                                .min_w(px(240.))
                                 .flex()
                                 .flex_col()
                                 .items_center()
-                                .gap(px(14.))
+                                .gap(px(8.))
                                 .bg(tok::inset())
                                 .border_1()
                                 .border_color(tok::border())
-                                .rounded(px(11.))
-                                .p(px(20.))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .children([
-                                            ("节能", tok::green(), active_idx == 0),
-                                            ("均衡", tok::accent(), active_idx == 1),
-                                            ("野兽", tok::amber(), active_idx == 2),
-                                        ].into_iter().map(|(lbl, col, is_act)| {
-                                            div()
-                                                .flex_1()
-                                                .flex()
-                                                .flex_col()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .h(px(if is_act { 12. } else { 8. }))
-                                                        .rounded_full()
-                                                        .bg(if is_act { col } else { tok::panel2() })
-                                                        .border_1()
-                                                        .border_color(if is_act { col } else { tok::border() }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .font(mono_font())
-                                                        .text_size(px(11.5))
-                                                        .text_color(if is_act { col } else { tok::faint() })
-                                                        .when(is_act, |d| d.font_weight(FontWeight::BOLD))
-                                                        .child(lbl),
-                                                )
-                                        })),
-                                )
+                                .rounded(px(12.))
+                                .p(px(16.))
+                                .child(mode_gauge(active_idx))
                                 .child(
                                     div()
                                         .font(mono_font())
-                                        .text_size(px(18.))
-                                        .font_weight(FontWeight::BOLD)
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(tok::text())
                                         .child(pl1_label),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(px(12.))
                                         .text_color(tok::muted())
                                         .child(desc),
                                 ),
@@ -162,13 +127,13 @@ pub fn page(
                         // Right: mode pills
                         .child(
                             div()
-                                .w(px(200.))
+                                .w(px(220.))
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
                                 .children([
                                     ("saving", "节能模式"),
-                                    ("intelligent", "智能模式"),
+                                    ("intelligent", "均衡模式"),
                                     ("performance", "野兽模式"),
                                 ].into_iter().map(|(m, label)| {
                                     let selected = match snap.perf {
@@ -199,9 +164,9 @@ pub fn page(
                     Some("拔掉电源时自动切到节能模式（policy），插回后恢复拔电前的模式并写日志。"),
                     Switch::new("perf-unplug-sw")
                         .checked(unplug_on)
-                        .color(tok::accent())
+                        .color(tok::accent_fill())
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            let next = !unplug_on;
+                            let next = !settings::get_bool("unplug_saving", false);
                             settings::set_bool("unplug_saving", next);
                             events::log(Level::Info, "ui", format!("unplug-to-saving = {}", if next { "on" } else { "off" }));
                             cx.notify();
@@ -216,9 +181,12 @@ pub fn page(
                             .checked(geek_on)
                             .color(tok::amber())
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                if geek_enabled {
-                                    actions::set_geek(!geek_on, &snap_geek, &slow_geek);
-                                    cx.notify();
+                                if !is_busy(&slow_geek) {
+                                    let cur = snap_geek.lock().unwrap_or_else(|e| e.into_inner()).perf;
+                                    if matches!(cur, "performance" | "geek") {
+                                        actions::set_geek(cur != "geek", &snap_geek, &slow_geek);
+                                        cx.notify();
+                                    }
                                 }
                             })),
                     ),
@@ -239,15 +207,134 @@ pub fn page(
                     Some("关机/睡眠时 USB 口是否继续供电（EnergyDrv）。"),
                     div().when(!usb_enabled, |d| d.opacity(0.45)).child(
                         seg("perf-usb-seg", &["关闭", "睡眠供电", "始终供电"], usb_idx, cx, move |i, _| {
-                            if usb_enabled {
+                            if !is_busy(&slow_usb) && snap_usb.lock().unwrap_or_else(|e| e.into_inner()).usb != "?" {
                                 let m = ["off", "sleep", "always"][i];
-                                actions::set_usb(m, &slow_usb);
+                                actions::set_usb(m, &snap_usb, &slow_usb);
                             }
                         }),
                     ),
                 )),
         )
         .child(sect("CPU", "", "近 60 采样"))
-        .child(panel().child(big_chart(&snap.mon.cpu, 100.0, tok::accent(), 120.0, "perf-cpu-big")))
+        .child(panel().child(big_chart(&snap.mon.cpu, 100.0, tok::accent(), 140.0, "perf-cpu-big")))
         .child(overview::per_core_bars_pub(&snap.mon.cores, &snap.mon.core_kinds))
+}
+
+fn mode_gauge(active_idx: usize) -> impl IntoElement {
+    let needle_deg: f32 = match active_idx {
+        0 => 150.0,
+        1 => 90.0,
+        _ => 30.0,
+    };
+    let needle_col = match active_idx {
+        0 => tok::muted(),
+        1 => tok::accent(),
+        _ => tok::amber(),
+    };
+    // P2-8: taller container & centered label so "均衡" clears the blue arc cleanly.
+    div()
+        .relative()
+        .w(px(236.))
+        .h(px(130.))
+        .child(
+            div()
+                .size_full()
+                .with_spring(
+                    "perf-gauge-needle",
+                    SpringAnimation::new(theme::motion::SPRING_SNAPPY)
+                        .to(needle_deg)
+                        .with_epsilon(0.2),
+                    move |el, deg| {
+                        el.child(
+                            canvas(
+                                move |_, _, _| {},
+                                move |bounds: Bounds<_>, _, window, _| {
+                                    let cx = bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0;
+                                    let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() - 12.0;
+                                    let r = 78.0_f32;
+                                    let segs = [
+                                        (180.0_f32, 124.0_f32, tok::faint().alpha(if active_idx == 0 { 0.95 } else { 0.45 })),
+                                        (118.0_f32, 62.0_f32, tok::accent().alpha(if active_idx == 1 { 1.0 } else { 0.35 })),
+                                        (56.0_f32, 0.0_f32, tok::amber().alpha(if active_idx == 2 { 1.0 } else { 0.35 })),
+                                    ];
+                                    for (start_d, end_d, col) in segs {
+                                        let mut b = PathBuilder::stroke(px(12.));
+                                        let steps = 20;
+                                        for i in 0..=steps {
+                                            let a = (start_d + (end_d - start_d) * (i as f32 / steps as f32)).to_radians();
+                                            let p = point(px(cx + r * a.cos()), px(cy - r * a.sin()));
+                                            if i == 0 { b.move_to(p); } else { b.line_to(p); }
+                                        }
+                                        if let Ok(path) = b.build() {
+                                            window.paint_path(path, col);
+                                        }
+                                    }
+                                    // Needle smoothly swept by spring angle
+                                    let na = deg.to_radians();
+                                    let tip = point(px(cx + (r - 16.0) * na.cos()), px(cy - (r - 16.0) * na.sin()));
+                                    let mut nb = PathBuilder::stroke(px(3.));
+                                    nb.move_to(point(px(cx), px(cy)));
+                                    nb.line_to(tip);
+                                    if let Ok(np) = nb.build() {
+                                        window.paint_path(np, needle_col);
+                                    }
+                                    // Center pivot ring
+                                    let mut pb = PathBuilder::fill();
+                                    for i in 0..=20 {
+                                        let a = (i as f32 / 20.0) * std::f32::consts::TAU;
+                                        let p = point(px(cx + 8.0 * a.cos()), px(cy + 8.0 * a.sin()));
+                                        if i == 0 { pb.move_to(p); } else { pb.line_to(p); }
+                                    }
+                                    if let Ok(pp) = pb.build() {
+                                        window.paint_path(pp, tok::inset());
+                                    }
+                                    let mut pr = PathBuilder::stroke(px(2.5));
+                                    for i in 0..=20 {
+                                        let a = (i as f32 / 20.0) * std::f32::consts::TAU;
+                                        let p = point(px(cx + 8.0 * a.cos()), px(cy + 8.0 * a.sin()));
+                                        if i == 0 { pr.move_to(p); } else { pr.line_to(p); }
+                                    }
+                                    if let Ok(pp) = pr.build() {
+                                        window.paint_path(pp, needle_col);
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        )
+                    },
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(0.))
+                .left(px(4.))
+                .text_size(px(10.))
+                .font(mono_font())
+                .text_color(if active_idx == 0 { tok::text() } else { tok::faint() })
+                .child("节能"),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(6.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .text_size(px(10.))
+                .font(mono_font())
+                .text_color(if active_idx == 1 { tok::accent() } else { tok::faint() })
+                .child("均衡"),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(0.))
+                .right(px(4.))
+                .text_size(px(10.))
+                .font(mono_font())
+                .text_color(if active_idx == 2 { tok::amber() } else { tok::faint() })
+                .child("野兽"),
+        )
 }

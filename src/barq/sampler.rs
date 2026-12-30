@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tray::pages::*;
 
-pub fn spawn(snap: Arc<Mutex<Snapshot>>, drv: Option<energy::Energy>) {
+pub fn spawn(snap: Arc<Mutex<Snapshot>>, slow: Arc<Mutex<Slow>>, drv: Option<energy::Energy>) {
     let mut drv = drv.map(DrvHandle);
     std::thread::spawn(move || {
         let mut tick = 0u64;
@@ -45,16 +45,14 @@ pub fn spawn(snap: Arc<Mutex<Snapshot>>, drv: Option<energy::Energy>) {
                     if vis_now != visible || (int_now <= 0.0) != (interval <= 0.0) {
                         break;
                     }
-                    if !visible {
-                        monitor::sample();
-                        let (sc, sm) = crate::selfstat::sample();
-                        monitor::publish_meta(sc, sm, 5.0, 1);
+                    let daemon_alive = tray::has_live_daemon();
+                    if !daemon_alive {
+                        tick += 1;
+                        collect_into(&snap, &mut drv, false, tick);
+                        policies(&snap, &mut prev_mode, &mut prev_ac, &mut pre_unplug_mode);
+                        saver::full_once_tick();
+                        crate::history::tick(saver::battery_percent());
                     }
-                    tick += 1;
-                    collect_into(&snap, &mut drv, false, tick);
-                    policies(&snap, &mut prev_mode, &mut prev_ac, &mut pre_unplug_mode);
-                    saver::full_once_tick();
-                    crate::history::tick(saver::battery_percent());
                     if osd::pending() || (!timeout.timed_out() && visible) {
                         tray::wake_ui();
                     }
@@ -74,16 +72,25 @@ pub fn spawn(snap: Arc<Mutex<Snapshot>>, drv: Option<energy::Energy>) {
                 snap.lock().unwrap_or_else(|e| e.into_inner()).mon = monitor::snapshot();
             }
             if tick % 2 == 0 {
-                crate::procs::sample();
+                let drawer_mem = slow.lock().unwrap_or_else(|e| e.into_inner()).drawer == Some("mem");
+                let mem_pct = snap.lock().unwrap_or_else(|e| e.into_inner()).mon.mem.last().copied().unwrap_or(f32::NAN);
+                let mem_th = settings::get_u64("mem_threshold", 92) as f32;
+                if drawer_mem || (mem_pct.is_finite() && mem_pct >= mem_th - 2.0) {
+                    crate::procs::sample();
+                }
             }
-            if last_batt_refresh.elapsed() > Duration::from_secs(300) {
+            if last_batt_refresh.elapsed() > Duration::from_secs(900) {
                 last_batt_refresh = Instant::now();
                 std::thread::spawn(crate::hwinfo::refresh_battery);
             }
-            policies(&snap, &mut prev_mode, &mut prev_ac, &mut pre_unplug_mode);
+            if !tray::has_live_daemon() {
+                policies(&snap, &mut prev_mode, &mut prev_ac, &mut pre_unplug_mode);
+                saver::full_once_tick();
+                crate::history::tick(saver::battery_percent());
+            } else {
+                prev_mode = snap.lock().unwrap_or_else(|e| e.into_inner()).perf;
+            }
             alerts(&snap, &mut mem_over_since, &mut temp_over_since, &mut mem_alerted, &mut temp_alerted, &mut batt_alerted);
-            saver::full_once_tick();
-            crate::history::tick(saver::battery_percent());
             super::overview::record_pl1(prev_mode, monitor::pl1_watts());
             tray::wake_ui();
             tick += 1;
@@ -122,7 +129,7 @@ fn policies(
         (g.perf, g.on_battery)
     };
     if mode != *prev_mode {
-        if !actions_recently_logged_mode(mode) {
+        if !events::recently_logged_mode(mode, 10) {
             events::log(events::Level::Acc, "Fn+Q", format!("mode: {} → {} (external)", *prev_mode, mode));
         }
         osd::show_mode(mode, !on_battery);
@@ -156,13 +163,6 @@ fn policies(
         }
         *prev_ac = on_battery;
     }
-}
-
-fn actions_recently_logged_mode(mode: &str) -> bool {
-    events::recent()
-        .last()
-        .map(|e| e.source != "Fn+Q" && e.msg.contains(&format!("→ {mode}")))
-        .unwrap_or(false)
 }
 
 fn alerts(

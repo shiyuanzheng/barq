@@ -59,7 +59,11 @@ fn is_intranet_ipv4(ip: &str) -> bool {
     let Some(v) = ipv4_to_u32(ip) else { return false };
     let a = v & 0xFF;        // first octet (network byte order: low byte first)
     let b = (v >> 8) & 0xFF; // second octet
-    a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b))
+    a == 10
+        || a == 127
+        || (a == 192 && b == 168)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT (Tailscale)
 }
 
 /// In-process ICMP echo (IcmpSendEcho) — replaces the ping.exe subprocess the
@@ -128,7 +132,7 @@ pub fn diag() -> Vec<(&'static str, String, bool)> {
     res.push(("IP地址", if ip_ok { "IPv4 地址正常".into() } else if apipa { "IP 为 169.254.x（DHCP 失败）".into() } else { "未获取到 IPv4 地址".into() }, ip_ok));
 
     // 4. hosts safety: only public-IP mappings are suspicious; normal intranet
-    //    mappings (10.x / 192.168.x / 172.16-31.x) are excluded (#9-21)
+    //    mappings (10.x / 192.168.x / 172.16-31.x / 100.64-127.x RFC 6598) are excluded (#9-21, P1-7)
     let hosts = std::fs::read_to_string(r"C:\Windows\System32\drivers\etc\hosts").unwrap_or_default();
     let suspicious = hosts.lines().filter(|l| {
         let t = l.trim();
@@ -271,6 +275,31 @@ fn monitor_loop() {
         } else {
             repair_fails += 1;
             if repair_fails >= 3 { REPAIR_STALLED.store(true, Ordering::Relaxed); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_intranet_ipv4;
+
+    #[test]
+    fn intranet_and_cgnat_whitelist() {
+        for ok in [
+            "10.0.0.1",
+            "127.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.71.1",
+            "100.64.0.0",
+            "100.94.166.103",
+            "100.112.230.116",
+            "100.127.255.255",
+        ] {
+            assert!(is_intranet_ipv4(ok), "expected intranet/CGNAT for {ok}");
+        }
+        for bad in ["100.63.255.255", "100.128.0.0", "172.15.0.1", "172.32.0.1", "8.8.8.8", "1.1.1.1"] {
+            assert!(!is_intranet_ipv4(bad), "expected public IP for {bad}");
         }
     }
 }

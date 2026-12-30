@@ -33,10 +33,6 @@ pub fn vsr_cached() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(media::vsr_available)
 }
-pub fn dolby_avail_cached() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(media::dolby_available)
-}
 
 pub fn collect(read_flip: bool, drv: &mut Option<energy::Energy>) -> Snapshot {
     if drv.is_none() {
@@ -47,7 +43,7 @@ pub fn collect(read_flip: bool, drv: &mut Option<energy::Energy>) -> Snapshot {
     if usb.is_none() || charge.is_none() {
         *drv = None;
     }
-    let dolby_avail = dolby_avail_cached();
+    let dolby = media::dolby_state();
     Snapshot {
         perf: its::read_mode(),
         usb: usb.unwrap_or("?").to_string(),
@@ -59,10 +55,10 @@ pub fn collect(read_flip: bool, drv: &mut Option<energy::Energy>) -> Snapshot {
         plan: String::new(),
         net_monitor: net::monitor_on(),
         repair_count: net::repair_count(),
-        dolby_avail,
-        dolby_on: media::dolby_enabled(),
-        dolby_profile: media::dolby_profile(),
-        dolby_profiles: if dolby_avail { media::dolby_profiles() } else { Vec::new() },
+        dolby_avail: dolby.avail,
+        dolby_on: dolby.enabled,
+        dolby_profile: dolby.profile,
+        dolby_profiles: dolby.profiles,
         vsr_avail: vsr_cached(),
         denoise_on: media::denoise_enabled(),
         flip: if read_flip { flip::read().ok() } else { None },
@@ -100,10 +96,13 @@ pub fn sample_interval() -> f32 {
 // ---------- slow state ----------
 #[derive(Clone)]
 pub struct Toast {
+    pub id: u64,
     pub msg: String,
     pub err: bool,
     pub at: Instant,
 }
+
+static NEXT_TOAST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone, Default)]
 pub struct Slow {
@@ -117,6 +116,7 @@ pub struct Slow {
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_focus: bool,
+    pub palette_idx: usize,
     pub drawer: Option<&'static str>,
     pub settings_group: usize,
     pub mem_alert_dismissed_at: Option<Instant>,
@@ -125,10 +125,21 @@ pub struct Slow {
     pub clean_selected: Vec<bool>,
     pub clean_scanning: bool,
     pub sensor_modal: bool,
+    pub right_rail_open: bool,
+}
+
+impl Slow {
+    pub fn with_settings() -> Self {
+        Self {
+            right_rail_open: settings::get_bool("right_rail", true),
+            ..Default::default()
+        }
+    }
 }
 
 pub fn toast(slow: &mut Slow, msg: impl Into<String>, err: bool) {
-    slow.toasts.push(Toast { msg: msg.into(), err, at: Instant::now() });
+    let id = NEXT_TOAST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    slow.toasts.push(Toast { id, msg: msg.into(), err, at: Instant::now() });
 }
 
 const BUSY_MAX: Duration = Duration::from_secs(60);
@@ -174,11 +185,10 @@ pub fn is_admin() -> bool {
 /// GUI elevation: relaunch as admin with "tray". On failure surface a toast.
 /// B-class: egui ViewportCommand replaced by tray::hide_main_window() FFI.
 pub fn elevate(slow: &Arc<Mutex<Slow>>) {
-    match crate::elevate(&["tray".to_string()]) {
+    match crate::elevate(&["tray".into(), "--from-elevate".into(), "--open-ui".into()]) {
         Ok(()) => {
-            crate::tray::hide_main_window();
             crate::shutdown_tray_window();
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(120));
             std::process::exit(0);
         }
         Err(e) => {

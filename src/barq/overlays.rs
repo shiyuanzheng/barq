@@ -3,14 +3,16 @@
 use super::actions;
 use super::pages;
 use super::state::*;
-use super::theme::{mono_font, tok};
-use super::widgets::btn;
+use super::theme::{self, mono_font, tok};
+use super::widgets::{btn, keycap};
 use super::BarqApp;
 use crate::{events, tray};
 use gpui_kit::{
-    Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px, rgb,
+    Animation, AnimationExt as _, Context, FontWeight, IntoElement, ParentElement, SharedString,
+    Styled, div, ease_out_quint, prelude::*, px, rgb,
 };
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{Icon, scroll::ScrollableElement as _};
+use gpui_kit::assets::IconName;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,8 +20,11 @@ use std::time::Duration;
 const TOAST_TTL: Duration = Duration::from_secs(4);
 
 /// Prune expired toasts and render active ones bottom-right.
-pub fn toasts(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> Option<impl IntoElement> {
-    let active: Vec<(usize, String, bool)> = {
+pub fn toasts(
+    slow: &Arc<Mutex<Slow>>,
+    cx: &mut Context<BarqApp>,
+) -> Option<impl IntoElement> {
+    let active: Vec<(u64, String, bool)> = {
         let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
         g.toasts.retain(|t| t.at.elapsed() < TOAST_TTL);
         if g.toasts.is_empty() {
@@ -27,51 +32,54 @@ pub fn toasts(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> Option<impl
         }
         g.toasts
             .iter()
-            .enumerate()
-            .map(|(i, t)| (i, t.msg.clone(), t.err))
+            .map(|t| (t.id, t.msg.clone(), t.err))
             .collect()
     };
     let slow_click = slow.clone();
     Some(
         div()
             .absolute()
-            .bottom(px(18.))
-            .right(px(320.))
+            .bottom(px(16.))
+            .right(px(20.))
             .flex()
             .flex_col()
             .gap(px(8.))
             .max_w(px(380.))
-            .children(active.into_iter().map(|(i, msg, err)| {
-                let border = if err { tok::red().alpha(0.65) } else { tok::border2() };
+            .children(active.into_iter().map(|(id, msg, err)| {
+                let border = if err { tok::red().alpha(0.6) } else { tok::border2() };
                 let accent = if err { tok::red() } else { tok::green() };
                 let sl = slow_click.clone();
                 div()
-                    .id(SharedString::from(format!("toast-{i}")))
+                    .id(SharedString::from(format!("toast-{id}")))
                     .flex()
                     .items_start()
-                    .gap(px(10.))
+                    .gap(px(12.))
                     .bg(tok::panel2())
                     .border_1()
                     .border_color(border)
-                    .rounded(px(10.))
-                    .px(px(14.))
-                    .py(px(10.))
+                    .rounded(px(8.))
+                    .px(px(16.))
+                    .py(px(12.))
                     .cursor_pointer()
-                    .child(div().size(px(8.)).mt(px(5.)).rounded_full().bg(accent))
+                    .child(div().size(px(8.)).mt(px(4.)).rounded_full().bg(accent))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(12.))
                             .text_color(tok::text())
                             .line_height(px(18.))
                             .child(msg),
                     )
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let mut g = sl.lock().unwrap_or_else(|e| e.into_inner());
-                        if i < g.toasts.len() {
-                            g.toasts.remove(i);
-                        }
+                        g.toasts.retain(|t| t.id != id);
                         cx.notify();
                     }))
+                    .with_animation(
+                        SharedString::from(format!("toast-enter-{id}")),
+                        Animation::new(Duration::from_millis(theme::motion::TOAST_MS))
+                            .with_easing(ease_out_quint()),
+                        |el, d| el.opacity(d).mr(px(-(1.0 - d) * 28.0)),
+                    )
             })),
     )
 }
@@ -91,13 +99,24 @@ pub fn sensor_modal(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> Optio
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(0x000000).alpha(0.55))
             .child(
                 div()
-                    .w(px(420.))
+                    .absolute()
+                    .inset_0()
+                    .bg(rgb(0x000000).alpha(0.55))
+                    .with_animation(
+                        "sensor-scrim-enter",
+                        Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                        |el, d| el.opacity(d),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(432.))
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(16.))
                     .bg(tok::window())
                     .border_1()
                     .border_color(tok::border2())
@@ -106,7 +125,7 @@ pub fn sensor_modal(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> Optio
                     .child(
                         div()
                             .text_size(px(16.))
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(tok::text())
                             .child("启用 CPU 传感器（PawnIO）"),
                     )
@@ -166,6 +185,12 @@ pub fn sensor_modal(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> Optio
                                     cx.notify();
                                 }),
                             )),
+                    )
+                    .with_animation(
+                        "sensor-modal-enter",
+                        Animation::new(Duration::from_millis(theme::motion::OVERLAY_MS))
+                            .with_easing(ease_out_quint()),
+                        |el, d| el.opacity(d).mt(px(-(1.0 - d) * 12.0)),
                     ),
             ),
     )
@@ -210,19 +235,34 @@ fn palette_actions() -> Vec<PaletteAction> {
                 pages::cleanup::start_scan(l);
             },
         },
+        PaletteAction {
+            label: "打开事件日志文件",
+            group: "日志",
+            run: |_, _| {
+                crate::ffi::open_in_explorer(&events::log_path());
+            },
+        },
     ]
 }
 
-/// Run the first command matching the current query (for Enter key).
-pub fn palette_run_first(snap: &Arc<Mutex<Snapshot>>, slow: &Arc<Mutex<Slow>>) {
-    let q = {
+/// Run the currently selected command (for Enter key).
+pub fn palette_run_selected(snap: &Arc<Mutex<Snapshot>>, slow: &Arc<Mutex<Slow>>) {
+    let (q, idx) = {
         let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
         g.palette_open = false;
-        g.palette_query.trim().to_string()
+        let q = g.palette_query.trim().to_string();
+        let idx = g.palette_idx;
+        g.palette_idx = 0;
+        (q, idx)
     };
     let acts = palette_actions();
-    if let Some(a) = acts.into_iter().find(|a| q.is_empty() || a.label.contains(&q) || a.group.contains(&q)) {
-        (a.run)(snap, slow);
+    let matched: Vec<PaletteAction> = acts
+        .into_iter()
+        .filter(|a| q.is_empty() || a.label.contains(&q) || a.group.contains(&q))
+        .collect();
+    if !matched.is_empty() {
+        let clamped = idx.min(matched.len() - 1);
+        (matched[clamped].run)(snap, slow);
     }
 }
 
@@ -231,9 +271,9 @@ pub fn palette(
     slow: &Arc<Mutex<Slow>>,
     cx: &mut Context<BarqApp>,
 ) -> Option<impl IntoElement> {
-    let (open, query) = {
+    let (open, query, raw_idx) = {
         let g = slow.lock().unwrap_or_else(|e| e.into_inner());
-        (g.palette_open, g.palette_query.clone())
+        (g.palette_open, g.palette_query.clone(), g.palette_idx)
     };
     if !open {
         return None;
@@ -245,9 +285,10 @@ pub fn palette(
         .enumerate()
         .filter(|(_, a)| q.is_empty() || a.label.contains(&q) || a.group.contains(&q))
         .collect();
+    let selected_idx = if matched.is_empty() { 0 } else { raw_idx.min(matched.len() - 1) };
     let slow_scrim = slow.clone();
     let display_query = if query.is_empty() {
-        "输入关键词搜索设置或动作…".to_string()
+        "搜索设置或动作".to_string()
     } else {
         query.clone()
     };
@@ -270,7 +311,12 @@ pub fn palette(
                     .on_click(cx.listener(move |_, _, _, cx| {
                         slow_scrim.lock().unwrap_or_else(|e| e.into_inner()).palette_open = false;
                         cx.notify();
-                    })),
+                    }))
+                    .with_animation(
+                        "palette-scrim-enter",
+                        Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                        |el, d| el.opacity(d),
+                    ),
             )
             .child(
                 div()
@@ -292,25 +338,15 @@ pub fn palette(
                             .py(px(12.))
                             .border_b_1()
                             .border_color(tok::border())
-                            .child(div().text_size(px(14.)).text_color(tok::faint()).child("⌕"))
-                            .child(div().flex_1().text_size(px(14.5)).text_color(query_color).child(display_query))
-                            .child(
-                                div()
-                                    .font(mono_font())
-                                    .text_size(px(10.))
-                                    .text_color(tok::faint())
-                                    .border_1()
-                                    .border_color(tok::border())
-                                    .rounded(px(4.))
-                                    .px(px(5.))
-                                    .child("ESC"),
-                            ),
+                            .child(Icon::new(IconName::Search).size(px(16.)).text_color(tok::faint()))
+                            .child(div().flex_1().text_size(px(14.)).text_color(query_color).child(display_query))
+                            .child(keycap("Esc")),
                     )
                     .child(
                         div()
                             .max_h(px(320.))
                             .overflow_y_scrollbar()
-                            .p(px(6.))
+                            .p(px(8.))
                             .flex()
                             .flex_col()
                             .gap(px(2.))
@@ -318,13 +354,14 @@ pub fn palette(
                                 d.child(
                                     div()
                                         .px(px(12.))
-                                        .py(px(14.))
+                                        .py(px(12.))
                                         .text_size(px(13.))
                                         .text_color(tok::muted())
                                         .child("无匹配动作"),
                                 )
                             })
-                            .children(matched.into_iter().map(|(i, a)| {
+                            .children(matched.into_iter().enumerate().map(|(pos, (i, a))| {
+                                let is_sel = pos == selected_idx;
                                 let s_arc = snap.clone();
                                 let sl = slow.clone();
                                 let run = a.run;
@@ -332,20 +369,53 @@ pub fn palette(
                                     .id(SharedString::from(format!("pal-{i}")))
                                     .flex()
                                     .items_center()
-                                    .justify_between()
+                                    .gap(px(8.))
                                     .px(px(12.))
-                                    .py(px(9.))
+                                    .py(px(8.))
                                     .rounded(px(8.))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(tok::panel2()))
-                                    .child(div().text_size(px(13.5)).text_color(tok::text()).child(a.label))
+                                    .when(is_sel, |d| d.bg(tok::panel2()))
+                                    .when(!is_sel, |d| d.hover(|s| s.bg(tok::panel2())))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(13.))
+                                            .text_color(if is_sel { tok::accent() } else { tok::text() })
+                                            .when(is_sel, |d| d.font_weight(FontWeight::MEDIUM))
+                                            .child(a.label),
+                                    )
                                     .child(div().font(mono_font()).text_size(px(11.)).text_color(tok::muted()).child(a.group))
+                                    .when(is_sel, |d| d.child(keycap("Enter")))
                                     .on_click(cx.listener(move |_, _, _, cx| {
-                                        sl.lock().unwrap_or_else(|e| e.into_inner()).palette_open = false;
+                                        let mut g = sl.lock().unwrap_or_else(|e| e.into_inner());
+                                        g.palette_open = false;
+                                        g.palette_idx = 0;
+                                        drop(g);
                                         run(&s_arc, &sl);
                                         cx.notify();
                                     }))
                             })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .px(px(16.))
+                            .py(px(8.))
+                            .border_t_1()
+                            .border_color(tok::border())
+                            .bg(tok::inset())
+                            .font(mono_font())
+                            .text_size(px(11.))
+                            .text_color(tok::faint())
+                            .child("↑↓ 选择 · Enter 执行 · Esc 关闭"),
+                    )
+                    .with_animation(
+                        "palette-box-enter",
+                        Animation::new(Duration::from_millis(theme::motion::OVERLAY_MS))
+                            .with_easing(ease_out_quint()),
+                        |el, d| el.opacity(d).mt(px(-(1.0 - d) * 12.0)),
                     ),
             ),
     )

@@ -6,6 +6,21 @@
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static SCAN_CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub fn cancel_scan() {
+    SCAN_CANCEL.store(true, Ordering::Relaxed);
+}
+
+pub fn reset_scan_cancel() {
+    SCAN_CANCEL.store(false, Ordering::Relaxed);
+}
+
+pub fn scan_cancelled() -> bool {
+    SCAN_CANCEL.load(Ordering::Relaxed)
+}
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
@@ -68,6 +83,7 @@ fn dir_size(dir: &Path) -> (u64, u64) {
     let mut count = 0u64;
     let entries = match fs::read_dir(dir) { Ok(e) => e, Err(_) => return (0, 0) };
     for e in entries.flatten() {
+        if scan_cancelled() { break; }
         let Ok(meta) = e.metadata() else { continue };
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { continue; }
         if meta.is_dir() {
@@ -90,6 +106,7 @@ fn scan_dir(dir: &Path, days: u64) -> (u64, u64, Vec<PathBuf>, u64) {
     let mut skipped = 0u64;
     let entries = match fs::read_dir(dir) { Ok(e) => e, Err(_) => return (0, 0, paths, 1) };
     for e in entries.flatten() {
+        if scan_cancelled() { break; }
         let p = e.path();
         let Ok(meta) = e.metadata() else { skipped += 1; continue };
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { continue; }
@@ -103,21 +120,30 @@ fn scan_dir(dir: &Path, days: u64) -> (u64, u64, Vec<PathBuf>, u64) {
     (bytes, count, paths, skipped)
 }
 
-/// Full GUI scan (background thread).
-pub fn scan(days: u64) -> Vec<CleanCat> {
+/// Full GUI scan (background thread). Returns None if cancelled mid-scan.
+pub fn scan(days: u64) -> Option<Vec<CleanCat>> {
+    reset_scan_cancel();
     let mut cats = Vec::new();
-    let mut add = |name: &'static str, dir: Option<PathBuf>| {
+    let dirs = [
+        ("用户临时文件", std::env::var("TEMP").ok().map(PathBuf::from)),
+        ("系统临时文件", Some(PathBuf::from("C:\\Windows\\Temp"))),
+        ("更新缓存", Some(PathBuf::from("C:\\Windows\\SoftwareDistribution\\Download"))),
+    ];
+    for (name, dir) in dirs {
+        if scan_cancelled() {
+            return None;
+        }
         let Some(dir) = dir else {
             cats.push(CleanCat { name, bytes: 0, count: 0, paths: Vec::new(), skipped: 0 });
-            return;
+            continue;
         };
         let (bytes, count, paths, skipped) = scan_dir(&dir, days);
+        if scan_cancelled() {
+            return None;
+        }
         cats.push(CleanCat { name, bytes, count, paths, skipped });
-    };
-    add("用户临时文件", std::env::var("TEMP").ok().map(PathBuf::from));
-    add("系统临时文件", Some(PathBuf::from("C:\\Windows\\Temp")));
-    add("更新缓存", Some(PathBuf::from("C:\\Windows\\SoftwareDistribution\\Download")));
-    cats
+    }
+    Some(cats)
 }
 
 #[repr(C)]

@@ -1,0 +1,907 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ThinkBook Lite — v2.8 深色版</title>
+<style>
+:root{
+  --bg:#0b0d10; --window:#12151a; --panel:#171b21; --panel2:#1c212a; --inset:#0e1116;
+  --border:#262d38; --border2:#323b49; --text:#e8ecf2; --muted:#98a2b3; --faint:#66707f;
+  --accent:#4cc2ff; --accent-dim:#17394d; --green:#3fb96f; --amber:#e8a33d; --red:#e5534b; --violet:#b083f0;
+  --mono:ui-monospace,"Cascadia Mono","JetBrains Mono",Consolas,monospace;
+}
+*{box-sizing:border-box} html,body{margin:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;background:var(--bg);color:var(--text);padding:26px;font-size:14px}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.wrap{max-width:1280px;margin:0 auto}
+.lede{color:var(--muted);line-height:1.75;margin:0 2px 16px;font-size:13.5px}
+.lede b{color:var(--text)}
+.window{background:var(--window);border:1px solid var(--border2);border-radius:14px;overflow:hidden;box-shadow:0 30px 80px rgba(0,0,0,.55)}
+.titlebar{height:42px;display:flex;align-items:center;gap:10px;padding:0 8px 0 14px;border-bottom:1px solid var(--border);background:var(--panel)}
+.mark{width:20px;height:20px;border-radius:5px;background:var(--accent);color:#06202f;display:grid;place-items:center;font:800 11px var(--mono)}
+.titlebar b{font-size:13px}.titlebar .ver{color:var(--faint);font:11px var(--mono)}
+.winbtns{margin-left:auto;display:flex}.winbtns button{width:44px;height:34px;color:var(--muted);border-radius:7px}
+.winbtns button:hover{background:var(--panel2);color:var(--text)} .winbtns button.close:hover{background:var(--red);color:#fff}
+.statusbar{display:flex;flex-wrap:wrap;gap:8px 22px;padding:7px 14px;border-bottom:1px solid var(--border);background:var(--inset);font:11.5px var(--mono);color:var(--muted)}
+.statusbar b{color:var(--text);font-weight:600}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);margin-right:6px;box-shadow:0 0 8px var(--green)}
+.statusbar .right{margin-left:auto;color:var(--faint)}
+.shell{display:grid;grid-template-columns:196px 1fr 302px;min-height:700px}
+.rail{border-right:1px solid var(--border);padding:14px 10px;display:flex;flex-direction:column;gap:1px;background:var(--panel)}
+.dev{padding:2px 10px 14px;border-bottom:1px solid var(--border);margin-bottom:10px}
+.dev .name{font-weight:700}.dev .meta{color:var(--muted);font-size:12px;margin-top:4px;line-height:1.6}
+.navlabel{font:10.5px var(--mono);letter-spacing:.14em;color:var(--faint);padding:13px 10px 5px}
+.nav{display:flex;align-items:center;gap:9px;width:100%;text-align:left;padding:7.5px 10px;border-radius:8px;color:var(--muted);font-size:13.5px}
+.nav svg{width:15px;height:15px;flex:none}.nav:hover{background:var(--panel2);color:var(--text)}
+.nav.active{background:var(--accent-dim);color:var(--accent);font-weight:650}
+.nav kbd{margin-left:auto;font:10px var(--mono);color:var(--faint);border:1px solid var(--border);border-radius:4px;padding:0 4px}
+.nav .badge{margin-left:auto;font:10.5px var(--mono);color:var(--amber);border:1px solid #5a431c;background:#2a2010;border-radius:99px;padding:0 7px}
+.railfoot{margin-top:auto;border-top:1px solid var(--border);padding-top:10px;font-size:12px;color:var(--muted);line-height:1.6;padding-left:10px;padding-right:10px}
+.railfoot b{color:var(--text)}
+.main{padding:16px 18px;min-width:0}
+.alert{display:flex;gap:12px;align-items:center;border:1px solid #5a431c;background:#211a0e;border-radius:10px;padding:11px 14px;margin-bottom:12px}
+.alert .tag{font:700 10.5px var(--mono);color:#0b0d10;background:var(--amber);border-radius:5px;padding:2px 7px;flex:none}
+.alert p{margin:0;color:var(--muted);font-size:13px;line-height:1.55}.alert p b{color:var(--text)}
+.btn{flex:none;background:var(--text);color:#0b0d10;font-weight:650;font-size:13px;padding:7px 13px;border-radius:8px}
+.btn.ghost{background:var(--panel2);color:var(--text);border:1px solid var(--border2)}
+.sect{display:flex;align-items:baseline;gap:10px;margin:16px 0 9px}
+.sect h2{font-size:13px;margin:0;letter-spacing:.04em}.sect span{color:var(--faint);font-size:11.5px}
+.sect .mono{margin-left:auto;color:var(--faint);font-size:11px}
+/* mode control */
+.modegrid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.mode{text-align:left;background:var(--panel);border:1px solid var(--border);border-radius:11px;padding:13px 15px;position:relative}
+.mode:hover{border-color:var(--border2)}
+.mode.active{border-color:var(--accent);background:linear-gradient(180deg,var(--accent-dim),var(--panel) 78%)}
+.mode .k{position:absolute;top:11px;right:12px;font:10px var(--mono);color:var(--faint);border:1px solid var(--border);border-radius:4px;padding:0 5px}
+.mode h3{margin:0 0 3px;font-size:15px}.mode p{margin:0;color:var(--muted);font-size:12px;line-height:1.55}
+.mode .w{font:700 20px var(--mono);margin-top:9px}.mode .w small{font-size:11px;color:var(--muted);font-weight:400}
+.mode.active h3{color:var(--accent)}
+/* telemetry */
+.tele{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}
+.tcard{background:var(--panel);border:1px solid var(--border);border-radius:11px;padding:11px 13px 7px;text-align:left;width:100%}
+.tcard:hover{border-color:var(--border2)}
+.tcard .lab{display:flex;font:600 11px var(--mono);letter-spacing:.08em;color:var(--muted)}
+.tcard .lab .st{margin-left:auto;letter-spacing:0}
+.st.ok{color:var(--green)}.st.warn{color:var(--amber)}
+.tcard .val{font:700 24px var(--mono);margin:5px 0 0;letter-spacing:-.02em}
+.tcard .val small{font-size:12px;color:var(--muted);font-weight:400}
+.tcard .ctx{font:11px var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tcard svg{width:100%;height:30px;display:block;margin-top:5px}
+.tcard.warn{border-color:#5a431c}
+.track{height:5px;background:var(--inset);border-radius:99px;overflow:hidden;margin:9px 0 6px}
+.track i{display:block;height:100%;background:var(--amber)}
+.cores{display:grid;grid-template-columns:repeat(8,1fr);gap:6px;margin-top:10px}
+.core{background:var(--inset);border:1px solid var(--border);border-radius:7px;padding:6px 7px;font:10px var(--mono);color:var(--faint)}
+.core .bar{height:3px;background:var(--panel2);border-radius:99px;margin-top:5px;overflow:hidden}
+.core .bar i{display:block;height:100%;background:var(--accent)}
+/* rows */
+.rows{background:var(--panel);border:1px solid var(--border);border-radius:11px;overflow:hidden}
+.row{display:flex;align-items:center;gap:12px;padding:10.5px 14px;border-top:1px solid var(--border);font-size:13.5px;width:100%;text-align:left}
+.row:first-child{border-top:0} button.row:hover{background:var(--panel2)}
+.row .desc{display:block;color:var(--muted);font-size:12px;margin-top:1px}
+.row .val{margin-left:auto;color:var(--muted);font:12px var(--mono);flex:none}
+.row .chev{color:var(--faint);flex:none}
+.switch{width:40px;height:23px;flex:none;border-radius:99px;background:var(--panel2);border:1px solid var(--border2);position:relative;transition:.16s;margin-left:auto}
+.switch::after{content:"";position:absolute;top:2px;left:2px;width:17px;height:17px;border-radius:50%;background:var(--muted);transition:.16s}
+.switch[aria-checked="true"]{background:var(--accent);border-color:var(--accent)}
+.switch[aria-checked="true"]::after{left:19px;background:#fff}
+.seg{display:flex;background:var(--inset);border:1px solid var(--border);border-radius:8px;padding:2px;gap:2px;margin-left:auto}
+.seg button{padding:4px 10px;border-radius:6px;font:12px var(--mono);color:var(--muted)}
+.seg button.active{background:var(--panel2);color:var(--text);font-weight:700}
+/* right column */
+.side{border-left:1px solid var(--border);background:var(--panel);padding:16px 14px;display:flex;flex-direction:column;gap:14px;min-width:0}
+.side h2{font-size:13px;margin:0 0 9px;letter-spacing:.04em}
+.log{background:var(--inset);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font:11px/1.85 var(--mono);color:var(--muted);height:252px;overflow:auto}
+.log .t{color:var(--faint)}.log .ok{color:var(--green)}.log .warn{color:var(--amber)}.log .acc{color:var(--accent)}
+.kv{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px dashed var(--border);font-size:12.5px;color:var(--muted)}
+.kv b{color:var(--text);font-family:var(--mono);font-weight:600}
+/* surfaces below */
+.surfaces{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:18px}
+.surface{background:var(--window);border:1px solid var(--border);border-radius:14px;padding:16px 18px}
+.surface h2{font-size:14px;margin:0 0 4px}.surface p{color:var(--muted);font-size:12.5px;line-height:1.65;margin:0 0 12px}
+.taskbar{display:flex;align-items:center;gap:8px;background:var(--inset);border:1px solid var(--border);border-radius:10px;padding:8px 10px}
+.taskbar .sp{flex:1}.trayicon{width:34px;height:34px;border-radius:8px;display:grid;place-items:center;background:var(--panel2);border:1px solid var(--border2);position:relative}
+.trayicon .pip{position:absolute;top:5px;right:5px;width:6px;height:6px;border-radius:50%;background:var(--amber)}
+.flyout{margin-top:10px;background:var(--panel);border:1px solid var(--border2);border-radius:12px;padding:14px;box-shadow:0 18px 44px rgba(0,0,0,.5);display:none}
+.flyout.show{display:block}
+.flyout .fh{display:flex;align-items:baseline;gap:8px;margin-bottom:10px}
+.flyout .fh b{font-size:13.5px}.flyout .fh span{color:var(--muted);font:11px var(--mono)}
+.flygrid{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:10px}
+.flygrid button{background:var(--inset);border:1px solid var(--border);border-radius:9px;padding:9px 4px;font-size:13px;color:var(--muted)}
+.flygrid button.active{border-color:var(--accent);color:var(--accent);font-weight:700;background:var(--accent-dim)}
+.flyrow{display:flex;justify-content:space-between;padding:7px 2px;border-top:1px solid var(--border);font-size:12.5px;color:var(--muted)}
+.flyrow b{color:var(--text);font-family:var(--mono);font-weight:600}
+.osd{margin-top:10px;display:flex;gap:12px;align-items:center;background:rgba(23,27,33,.94);border:1px solid var(--border2);border-radius:12px;padding:13px 16px;box-shadow:0 18px 44px rgba(0,0,0,.5);opacity:0;transform:translateY(6px);transition:.22s}
+.osd.show{opacity:1;transform:none}
+.osd .ic{width:34px;height:34px;border-radius:9px;background:var(--accent-dim);color:var(--accent);display:grid;place-items:center;font:800 14px var(--mono);flex:none}
+.osd b{display:block;font-size:14px}.osd span{color:var(--muted);font-size:12px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,14px);background:var(--text);color:#0b0d10;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;z-index:40;opacity:0;pointer-events:none;transition:.2s;display:flex;gap:14px}
+.toast.show{opacity:1;transform:translate(-50%,0);pointer-events:auto}.toast button{font-weight:800;text-decoration:underline}
+.hidden-note{display:none;margin-top:14px;border:1px dashed var(--border2);border-radius:12px;padding:18px;color:var(--muted);line-height:1.7;font-size:13.5px}
+.hidden-note.show{display:block}.hidden-note b{color:var(--text)}
+@media(max-width:1080px){.shell{grid-template-columns:196px 1fr}.side{grid-column:1/-1;border-left:0;border-top:1px solid var(--border)}.tele{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:760px){body{padding:0}.shell{grid-template-columns:58px 1fr}.rail .dev,.navlabel,.nav span.txt,.nav kbd,.railfoot{display:none}.nav{justify-content:center}.modegrid,.surfaces{grid-template-columns:1fr}.tele{grid-template-columns:1fr 1fr}.cores{grid-template-columns:repeat(4,1fr)}}
+
+.help{display:inline-grid;place-items:center;width:15px;height:15px;border-radius:50%;border:1px solid var(--border2);
+ color:var(--faint);font-size:10px;margin-left:5px;vertical-align:2px;position:relative;flex:none;padding:0}
+.help:hover,.help:focus-visible{color:var(--accent);border-color:var(--accent)}
+.help::after{content:attr(data-tip);position:absolute;left:50%;bottom:calc(100% + 8px);transform:translate(-50%,3px);
+ width:max-content;max-width:230px;white-space:normal;text-align:left;background:#1c212a;color:#e8ecf2;
+ border:1px solid rgba(255,255,255,.14);border-radius:9px;padding:8px 10px;font-size:12px;line-height:1.55;
+ opacity:0;pointer-events:none;transition:.16s;z-index:50;box-shadow:0 14px 34px rgba(0,0,0,.45)}
+.help:hover::after,.help:focus-visible::after{opacity:1;transform:translate(-50%,0)}
+.telepanel{background:var(--panel);border:1px solid var(--border);border-radius:11px;overflow:hidden}
+.telehead{display:flex;align-items:center;gap:14px;padding:10px 14px 4px}
+.legend{display:flex;gap:6px;margin-left:auto;flex-wrap:wrap}
+.legend button{font:11px var(--mono);color:var(--muted);border:1px solid var(--border);border-radius:99px;padding:2.5px 9px}
+.legend button i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
+.legend button.off{opacity:.38;text-decoration:line-through}
+.mrow{display:grid;grid-template-columns:52px 108px 1fr 150px 64px;gap:12px;align-items:center;
+ padding:7px 14px;border-top:1px solid var(--border);font-size:13px;width:100%;text-align:left}
+button.mrow:hover{background:var(--panel2)}
+.mrow .lab{font:600 11px var(--mono);letter-spacing:.08em;color:var(--muted)}
+.mrow .val{font:700 17px var(--mono)} .mrow .val small{font-size:11px;color:var(--muted);font-weight:400}
+.mrow .ctx{font:11.5px var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mrow canvas{width:150px;height:26px;display:block}
+.mrow .st{font:11px var(--mono);text-align:right}
+.telepanel .cores{margin:0;padding:10px 14px 12px;border-top:1px solid var(--border)}
+.settings-page{display:none;grid-template-columns:190px 1fr;min-height:700px}
+.settings-page.show{display:grid}
+.setnav{border-right:1px solid var(--border);padding:16px 10px;display:flex;flex-direction:column;gap:1px;background:var(--panel)}
+.setnav button{text-align:left;padding:8px 11px;border-radius:8px;color:var(--muted);font-size:13.5px}
+.setnav button:hover{background:var(--panel2);color:var(--text)}
+.setnav button.active{background:var(--accent-dim);color:var(--accent);font-weight:650}
+.setmain{padding:20px 24px;max-width:760px}
+.setgroup{display:none}.setgroup.show{display:block}
+.setgroup h2{font-size:16px;margin:2px 0 12px}
+.swatches{display:flex;gap:8px;margin-left:auto}
+.swatches button{width:24px;height:24px;border-radius:50%;border:2px solid transparent}
+.swatches button.active{border-color:var(--text);transform:scale(1.12)}
+select,input[type="text"]{background:var(--inset);color:var(--text);border:1px solid var(--border);
+ border-radius:8px;padding:6px 9px;font:12.5px var(--mono);margin-left:auto}
+@media(max-width:760px){.mrow{grid-template-columns:44px 92px 1fr 54px}.mrow canvas{display:none}
+ .settings-page{grid-template-columns:1fr}.setnav{flex-direction:row;flex-wrap:wrap}}
+
+/* v2.3 light theme: muted system-tool greys, no glare */
+.alert{background:color-mix(in srgb,var(--amber) 13%,var(--panel));border-color:color-mix(in srgb,var(--amber) 55%,transparent)}
+.alert p{color:var(--muted)} .alert p b{color:var(--text)}
+.btn{color:var(--window)}
+.toast{color:var(--window)}
+.mpage{display:none}.mpage.show{display:block;animation:fadein .2s ease}
+@keyframes fadein{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.scrim{position:fixed;inset:0;background:rgba(8,12,18,.45);opacity:0;pointer-events:none;transition:.2s;z-index:40}
+.scrim.show{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;height:100dvh;width:min(390px,92vw);background:var(--window);
+ border-left:1px solid var(--border2);z-index:41;transform:translateX(105%);transition:.24s cubic-bezier(.3,.8,.3,1);
+ padding:20px;overflow:auto;box-shadow:-24px 0 60px rgba(0,0,0,.35)}
+.drawer.show{transform:none}
+.drawer h2{margin:0;font-size:17px}
+.drawer canvas{width:100%;height:110px;display:block;margin:14px 0}
+.palette{position:fixed;left:50%;top:11dvh;transform:translate(-50%,-8px);width:min(530px,92vw);
+ background:var(--window);border:1px solid var(--border2);border-radius:13px;z-index:42;
+ opacity:0;pointer-events:none;transition:.18s;overflow:hidden;box-shadow:0 28px 70px rgba(0,0,0,.45)}
+.palette.show{opacity:1;pointer-events:auto;transform:translate(-50%,0)}
+.palette input{width:100%;border:0;background:none;padding:15px 17px;font-size:15px;color:var(--text);outline:none}
+.palette .acts{border-top:1px solid var(--border);padding:6px}
+.palette .acts button{display:flex;width:100%;text-align:left;padding:9.5px 12px;border-radius:9px;font-size:13.5px}
+.palette .acts button:hover{background:var(--panel2)}
+.palette .acts span{margin-left:auto;color:var(--faint);font:11px var(--mono)}
+.diagsteps{font:12px/2 var(--mono);color:var(--muted);padding:6px 14px 10px;display:none}
+.diagsteps.show{display:block}.diagsteps .ok{color:var(--green)}
+.cleanrow{display:flex;gap:10px;align-items:center;padding:10px 14px;border-top:1px solid var(--border);font-size:13.5px}
+.cleanrow .sz{margin-left:auto;font:12px var(--mono);color:var(--muted)}
+
+/* v2.4 rich subpages (Lenovo-inspired, geek density kept) */
+.hero-panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:20px 22px;margin-bottom:12px}
+.hero-head{display:flex;align-items:center;gap:11px}
+.hero-head h2{font-size:19px;margin:0}
+.hero-head .sub{color:var(--muted);font-size:12.5px;margin-top:3px}
+.hero-body{display:grid;grid-template-columns:1fr 210px;gap:22px;align-items:center;margin-top:8px}
+.pills{display:flex;flex-direction:column;gap:10px}
+.pills button{display:flex;align-items:center;gap:9px;text-align:left;padding:11px 16px;border-radius:99px;
+ border:1px solid var(--border);color:var(--muted);font-size:14px;transition:.16s;background:var(--panel)}
+.pills button::before{content:"";width:15px;height:15px;border-radius:50%;border:1.5px solid var(--faint);flex:none}
+.pills button:hover{border-color:var(--accent);color:var(--text)}
+.pills button.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700;
+ box-shadow:0 8px 22px color-mix(in srgb,var(--accent) 45%,transparent)}
+.pills button.active::before{border-color:#fff;background:radial-gradient(circle,#fff 0 4px,transparent 5px)}
+.mode-desc{text-align:center;color:var(--muted);font-size:13px;margin-top:4px}
+.gauge-wrap{display:grid;place-items:center}
+#gaugeNeedle{transition:transform .7s cubic-bezier(.3,1.4,.4,1);transform-origin:160px 150px}
+.net-hero{display:grid;place-items:center;padding:16px 0 6px}
+.net-hero svg{width:min(520px,100%);height:auto}
+.pulse-dot{animation:pulse 1.8s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.25}50%{opacity:1}}
+.diaglist{display:flex;flex-direction:column}
+.diagitem{display:grid;grid-template-columns:34px 128px 1fr 26px;gap:12px;align-items:center;
+ padding:12px 4px;border-top:1px solid var(--border);font-size:13.5px}
+.diagitem:first-child{border-top:0}
+.diagitem .ic{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;
+ background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent);font-size:14px}
+.diagitem .d{color:var(--muted);font-size:12.5px}
+.diagitem .st{width:20px;height:20px;border-radius:50%;border:1.5px solid var(--border2);
+ display:grid;place-items:center;font-size:11px;color:#fff}
+.diagitem.run .st{border-color:var(--accent);border-top-color:transparent;animation:spin .7s linear infinite}
+.diagitem.ok .st{background:var(--green);border-color:var(--green)}
+@keyframes spin{to{transform:rotate(360deg)}}
+.batt-viz{display:flex;align-items:center;gap:22px}
+.batt-shell{width:230px;height:96px;border:2.5px solid var(--border2);border-radius:16px;position:relative;padding:5px;flex:none}
+.batt-shell::after{content:"";position:absolute;right:-13px;top:50%;transform:translateY(-50%);
+ width:7px;height:36px;border-radius:0 5px 5px 0;background:var(--border2)}
+.batt-fill{height:100%;width:76%;border-radius:11px;position:relative;overflow:hidden;
+ background:linear-gradient(90deg,var(--green),color-mix(in srgb,var(--green) 55%,#fff));
+ transition:width .8s ease}
+.batt-fill::after{content:"";position:absolute;inset:0;
+ background:linear-gradient(110deg,transparent 30%,rgba(255,255,255,.35) 50%,transparent 70%);
+ animation:shimmer 2.6s ease-in-out infinite}
+@keyframes shimmer{0%{transform:translateX(-100%)}60%,100%{transform:translateX(100%)}}
+.batt-limit{position:absolute;top:-7px;bottom:-7px;width:2px;background:var(--amber)}
+.batt-limit span{position:absolute;top:-19px;left:50%;transform:translateX(-50%);
+ font:10px var(--mono);color:var(--amber);white-space:nowrap}
+.rings-viz{display:grid;place-items:center;padding:10px 0}
+.ring-c{border-radius:50%;display:grid;place-items:center}
+.ring1{width:230px;height:230px;background:color-mix(in srgb,var(--accent) 7%,transparent);animation:ringpulse 3s ease-in-out infinite}
+.ring2{width:172px;height:172px;background:color-mix(in srgb,var(--accent) 12%,transparent);animation:ringpulse 3s .4s ease-in-out infinite}
+.ring3{width:116px;height:116px;background:linear-gradient(145deg,var(--accent),color-mix(in srgb,var(--accent) 55%,#7c5cff));
+ color:#fff;font-size:38px;box-shadow:0 18px 40px color-mix(in srgb,var(--accent) 45%,transparent)}
+@keyframes ringpulse{0%,100%{transform:scale(1)}50%{transform:scale(1.035)}}
+.hwlist{display:flex;flex-direction:column}
+.hwitem{display:flex;gap:15px;padding:13px 6px;border-top:1px solid var(--border);align-items:flex-start}
+.hwitem:first-child{border-top:0}
+.hwitem .tile{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;font-size:18px;flex:none}
+.hwitem .lab{color:var(--muted);font-size:12.5px}
+.hwitem .model{font-weight:700;font-size:15px;margin:2px 0}
+.hwitem .spec{color:var(--muted);font-size:12.5px;font-family:var(--mono)}
+.hw-hidden .model,.hw-hidden .spec{filter:blur(6px);user-select:none}
+.clean-grid{display:grid;grid-template-columns:220px 1fr;gap:20px;align-items:center}
+@media(max-width:820px){.hero-body,.clean-grid{grid-template-columns:1fr}.diagitem{grid-template-columns:34px 1fr 26px}.diagitem .d{display:none}}
+
+/* v2.5 dark polish */
+:root{--bg:#080a0d;--window:#101318;--panel:#161b22;--panel2:#1d232d;--inset:#0c0f14;
+ --border:#232b36;--border2:#2f3947;--text:#e9edf3;--muted:#97a1b0;--faint:#626d7c;
+ --accent-dim:#16324a}
+body{background:radial-gradient(1000px 560px at 15% -10%,rgba(76,194,255,.10),transparent 60%),
+ radial-gradient(900px 520px at 95% 110%,rgba(176,131,240,.08),transparent 60%),var(--bg)}
+.window{box-shadow:0 34px 90px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.05)}
+.titlebar{background:linear-gradient(180deg,#171c24,#13171f)}
+.rail{background:linear-gradient(180deg,#13171f,#101318)}
+.side{background:#12161d}
+.tcard,.mode,.hero-panel,.panel,.rows,.telepanel{box-shadow:inset 0 1px 0 rgba(255,255,255,.035)}
+.tcard{transition:border-color .16s,transform .16s,background .16s}
+.tcard:hover{transform:translateY(-1px);background:#19202a}
+.mode.active{box-shadow:0 10px 28px rgba(76,194,255,.14),inset 0 1px 0 rgba(255,255,255,.05)}
+.nav{position:relative;transition:background .14s,color .14s}
+.nav.active::before{content:"";position:absolute;left:-10px;top:20%;bottom:20%;width:3px;
+ border-radius:0 3px 3px 0;background:var(--accent)}
+.row{transition:background .13s}
+.switch[aria-checked="true"]{box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)}
+.alert{background:linear-gradient(90deg,rgba(232,163,61,.16),rgba(232,163,61,.06));
+ border-color:rgba(232,163,61,.45)}
+.log{background:#0a0d11;border-color:#1e2631}
+.log::-webkit-scrollbar,.drawer::-webkit-scrollbar{width:8px}
+.log::-webkit-scrollbar-thumb,.drawer::-webkit-scrollbar-thumb{background:#2a333f;border-radius:99px}
+::selection{background:color-mix(in srgb,var(--accent) 40%,transparent)}
+.sect h2{letter-spacing:.05em}
+.core{background:#12161d}
+.pills button{background:#171c24}
+.pills button.active{background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 88%,#fff),var(--accent))}
+.hero-panel{background:linear-gradient(180deg,#171d26,#141922)}
+.hwitem .tile{box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+.surface{background:#11151c}
+.deskmon{background:rgba(13,17,23,.94)}
+.statusbar{background:#0a0d11}
+.search,.winbtns button{transition:background .14s,color .14s}
+
+/* v2.7 dark = v2 palette */
+:root,[data-theme="dark"]{--bg:#0b0d10;--window:#12151a;--panel:#171b21;--panel2:#1c212a;--inset:#0e1116;
+ --border:#262d38;--border2:#323b49;--text:#e8ecf2;--muted:#98a2b3;--faint:#66707f;--accent-dim:#17394d}
+[data-theme="dark"] body{background:var(--bg)}
+[data-theme="dark"] .titlebar,[data-theme="dark"] .rail{background:var(--window)}
+[data-theme="dark"] .side{background:var(--window)}
+[data-theme="dark"] .hero-panel{background:var(--panel)}
+[data-theme="dark"] .pills button{background:var(--panel)}
+[data-theme="dark"] .log{background:var(--inset)}
+[data-theme="dark"] .core{background:var(--inset)}
+[data-theme="dark"] .surface{background:#0e1116}
+[data-theme="dark"] .statusbar{background:var(--inset)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="window" id="appWindow">
+  <div class="titlebar"><div class="mark">T</div><b>ThinkBook Lite</b><span class="ver">v0.x · rust · daemon+ui</span>
+    <button id="searchBtn" style="margin-left:auto;display:flex;gap:7px;align-items:center;background:var(--inset);border:1px solid var(--border);border-radius:8px;padding:5px 10px;color:var(--faint);font-size:12.5px">⌕ 搜索<kbd style="font:10px var(--mono);border:1px solid var(--border);border-radius:4px;padding:0 4px">Ctrl K</kbd></button>
+    <div class="winbtns" style="margin-left:8px"><button aria-label="最小化">—</button><button aria-label="最大化">▢</button><button class="close" id="closeBtn" aria-label="关闭（隐藏到托盘）">✕</button></div></div>
+  <div class="statusbar">
+    <span><span class="dot"></span>daemon <b>running</b></span>
+    <span>pid <b>4820</b></span><span>uptime <b id="uptime">6d 04:12</b></span>
+    <span>self <b>0.1% CPU · 18 MB</b></span><span>采样 <b id="sampleState">1s（窗口可见）</b></span>
+    <span class="right">AC 接入 · 管理员 · 示例数据</span>
+  </div>
+  <div class="shell">
+    <aside class="rail">
+      <button class="nav active" data-page="overview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg><span class="txt">概览</span><span class="badge">MEM 95%</span></button>
+      <div class="navlabel">CONTROL</div>
+      <button class="nav" data-page="performance"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 4.5 13.5H11L9.5 22 19 9.5h-6.5z"/></svg><span class="txt">性能</span><kbd>Fn+Q</kbd></button>
+      <button class="nav" data-page="network"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0"/><circle cx="12" cy="19" r="1" fill="currentColor"/></svg><span class="txt">网络</span></button>
+      <button class="nav" data-page="power"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="8" width="17" height="9" rx="2"/><path d="M22 11v3M6 11v3M10 11v3"/></svg><span class="txt">电源与电池</span></button>
+      <button class="nav" data-page="av"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 10v4h4l5 4V6l-5 4zM16 9a4 4 0 0 1 0 6"/></svg><span class="txt">音视频</span></button>
+      <div class="navlabel">SYSTEM</div>
+      <button class="nav" data-page="hardware"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg><span class="txt">硬件信息</span></button>
+      <button class="nav" data-page="cleanup"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13"/></svg><span class="txt">清理</span></button>
+      <button class="nav" id="settingsNav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1a7 7 0 0 0 2 1.2L10 21h4l.5-2.6a7 7 0 0 0 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/></svg><span class="txt">设置</span><kbd>Ctrl+,</kbd></button>
+      <div class="railfoot"><span class="dot"></span>daemon · 0.1%*</div>
+    </aside>
+
+    <main class="main">
+      <section class="mpage show" id="mpage-overview">
+      <div class="alert"><span class="tag">WARN</span>
+        <p>内存 <b class="mono">14.9/15.7 GB · 95%</b>，其余指标正常。已持续 12 分钟，未触发自动动作。</p>
+        <button class="btn" id="memBtn">查看占用进程</button></div>
+
+      <div class="sect"><h2>性能模式</h2><span>与 Fn+Q 双向同步</span><span class="mono">keys 1 / 2 / 3</span></div>
+      <div class="modegrid" id="modeGrid">
+        <button class="mode" data-mode="节能"><span class="k">1</span><h3>节能</h3><div class="w">~12<small> W 上限*</small></div></button>
+        <button class="mode" data-mode="均衡"><span class="k">2</span><h3>均衡</h3><div class="w">~20<small> W 上限*</small></div></button>
+        <button class="mode active" data-mode="野兽"><span class="k">3</span><h3>野兽</h3><div class="w">~27<small> W 上限*</small></div></button>
+      </div>
+
+      <div class="sect"><h2>遥测</h2><span class="mono" id="tickState">live · 1s</span></div>
+      <div class="tele">
+        <button class="tcard" data-detail="CPU"><div class="lab">CPU<span class="st ok">OK</span></div><div class="val" data-live="cpu">21<small>%</small></div><div class="ctx">1.9GHz · 75°C · 27W</div><canvas data-spark="cpu" style="width:100%;height:34px;display:block;margin-top:5px"></canvas></button>
+        <button class="tcard warn" id="memCard"><div class="lab">MEM<span class="st warn">95%</span></div><div class="val">14.9<small>/15.7G</small></div><div class="ctx">free ~0.8G · swap —</div><div class="track"><i style="width:95%"></i></div><div class="ctx" style="color:var(--amber)">top processes ›</div></button>
+        <button class="tcard" data-detail="GPU"><div class="lab">GPU<span class="st ok">OK</span></div><div class="val" data-live="gpu">36<small>%</small></div><div class="ctx">engine: 3D</div><canvas data-spark="gpu" style="width:100%;height:34px;display:block;margin-top:5px"></canvas></button>
+        <button class="tcard" data-detail="磁盘"><div class="lab">DISK<span class="st ok">IDLE</span></div><div class="val">7.0<small>MB/s</small></div><div class="ctx">active 2%</div><canvas data-spark="disk" style="width:100%;height:34px;display:block;margin-top:5px"></canvas></button>
+        <button class="tcard" data-detail="网络"><div class="lab">NET<span class="st ok">UP</span></div><div class="val">62<small>KB/s</small></div><div class="ctx">↓19K ↑43K</div><canvas data-spark="net" style="width:100%;height:34px;display:block;margin-top:5px"></canvas></button>
+        <button class="tcard" id="battCard"><div class="lab">BATTERY<span class="st" style="color:var(--green)">AC</span></div><div class="val">76<small>%</small></div><div class="ctx">电源供电 · 养护上限 80%</div><canvas data-spark="batt" style="width:100%;height:34px;display:block;margin-top:5px"></canvas><div class="ctx">健康度 90% · 近 24h* ›</div></button>
+      </div>
+      <div class="cores" id="cores"></div>
+
+      <div class="sect"><h2>快捷开关</h2><span>即时生效 · 写入事件日志</span></div>
+      <div class="rows">
+        <div class="row"><div>智能续航<button class="help" data-tip="拔电自动降功耗，插回恢复原模式。">?</button></div><button class="switch" role="switch" aria-checked="false" data-name="智能续航"></button></div>
+        <div class="row"><div>断网自动恢复<button class="help" data-tip="检测到断网时自动重置适配器并重连。最近检查 13:41。">?</button></div><span class="val">enabled</span></div>
+        <div class="row" id="diagBtn" role="button" tabindex="0" style="cursor:pointer"><div>网络诊断<button class="help" data-tip="网关 → DNS → 代理 → 外网，逐步报告，失败停在哪步报哪步。">?</button></div><span class="chev" style="margin-left:auto">›</span></div>
+        <div class="row"><div>杜比音效</div><span class="val">个性化</span><span class="chev">›</span></div>
+        <div class="row"><div>扬声器降噪</div><button class="switch" role="switch" aria-checked="false" data-name="扬声器降噪"></button></div>
+        <div class="row"><div>开盖开机</div><button class="switch" role="switch" aria-checked="true" data-name="开盖开机"></button></div>
+      </div>
+      <p style="color:var(--faint);font-size:11.5px;margin:10px 2px 0">* 示例值</p>
+
+      </section>
+      <section class="mpage" id="mpage-performance">
+        <div class="hero-panel">
+          <div class="hero-head"><div><h2>性能切换</h2><div class="sub">Fn+Q 快速切换</div></div>
+            <button class="help" data-tip="与键盘 Fn+Q 双向同步；切换后 OSD 短暂提示。">?</button></div>
+          <div class="hero-body">
+            <div class="gauge-wrap"><svg width="320" height="205" viewBox="0 0 320 205" aria-hidden="true">
+              <path d="M45 165 A125 125 0 0 1 118 48" fill="none" stroke="var(--panel2)" stroke-width="15" stroke-linecap="round"/>
+              <path d="M132 42 A125 125 0 0 1 205 42" fill="none" stroke="color-mix(in srgb,var(--amber) 45%,var(--panel2))" stroke-width="15" stroke-linecap="round"/>
+              <path d="M220 48 A125 125 0 0 1 278 165" fill="none" stroke="#f07818" stroke-width="15" stroke-linecap="round"/>
+              <g id="gaugeNeedle"><path d="M160 150 L252 128 L160 160 Z" fill="#f59a4e"/></g>
+              <circle cx="160" cy="150" r="13" fill="var(--panel)" stroke="#f07818" stroke-width="4"/>
+              <text x="160" y="196" text-anchor="middle" fill="var(--muted)" font-size="12" font-family="var(--mono)" id="gaugeLabel">野兽 · ~27W*</text>
+            </svg></div>
+            <div class="pills" id="perfModeSeg">
+              <button data-mode="节能">节能模式</button>
+              <button data-mode="均衡">智能模式</button>
+              <button data-mode="野兽" class="active">野兽模式</button>
+            </div>
+          </div>
+          <p class="mode-desc" id="modeDesc">最大限度发挥性能，温度和噪声相应提高</p>
+        </div>
+        <div class="rows">
+          <div class="row"><div>拔电自动切节能</div><button class="switch" role="switch" aria-checked="true" data-name="拔电自动切节能"></button></div>
+          <div class="row"><div>温度告警阈值</div><input type="text" value="95°C" size="6" aria-label="温度告警阈值"></div>
+        </div>
+        <div class="sect"><h2>CPU</h2><span class="mono">60s</span></div>
+        <div class="telepanel" style="padding:8px 6px 2px"><canvas data-spark="cpu" style="width:100%;height:110px;display:block"></canvas></div>
+        <div class="cores" id="coresPerf" style="margin-top:10px"></div>
+      </section>
+      <section class="mpage" id="mpage-network">
+        <div class="hero-panel">
+          <div class="hero-head"><div><h2>断网恢复</h2><div class="sub">智能检测，断开时快速恢复</div></div>
+            <button class="switch" role="switch" aria-checked="true" data-name="断网自动恢复" style="margin-left:auto"></button></div>
+          <div class="net-hero"><svg viewBox="0 0 520 170" aria-hidden="true">
+            <rect x="52" y="78" width="104" height="66" rx="7" fill="none" stroke="var(--accent)" stroke-width="2.5" opacity=".75"/>
+            <rect x="63" y="89" width="82" height="44" rx="4" fill="color-mix(in srgb,var(--accent) 14%,transparent)"/>
+            <path d="M42 152h124" stroke="var(--accent)" stroke-width="3" stroke-linecap="round" opacity=".6"/>
+            <path d="M170 96 Q255 30 322 58" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-dasharray="1 9" stroke-linecap="round" class="pulse-dot"/>
+            <path d="M300 52a44 44 0 0 1 62 0M312 68a27 27 0 0 1 38 0" fill="none" stroke="var(--accent)" stroke-width="6" stroke-linecap="round" opacity=".55"/>
+            <circle cx="331" cy="84" r="6" fill="var(--accent)" opacity=".7"/>
+            <circle cx="448" cy="104" r="42" fill="color-mix(in srgb,var(--accent) 16%,transparent)"/>
+            <ellipse cx="448" cy="104" rx="58" ry="17" fill="none" stroke="var(--accent)" stroke-width="2" opacity=".45" transform="rotate(-18 448 104)"/>
+          </svg></div>
+          <p class="mode-desc">✓ 已恢复 <b class="mono">0</b> 次 · 最近检查 13:41</p>
+        </div>
+        <div class="hero-panel">
+          <div class="hero-head"><div><h2>网络诊断</h2><div class="sub">检测连接状态，发现问题并尝试修复</div></div>
+            <button class="btn" id="diagBtn2" style="margin-left:auto">开始诊断</button></div>
+          <div class="diaglist" id="diagList" style="margin-top:12px"></div>
+        </div>
+      </section>
+      <section class="mpage" id="mpage-power">
+        <div class="hero-panel">
+          <div class="hero-head"><div><h2>电源与电池</h2><div class="sub">SMP · L21M4PD6 · 设计容量 62 Wh · 健康度 90%</div></div>
+            <span class="mono" style="margin-left:auto;color:var(--green)">⚡ AC 供电中</span></div>
+          <div class="batt-viz" style="margin-top:26px">
+            <div class="batt-shell"><div class="batt-fill"></div>
+              <div class="batt-limit" style="left:80%"><span>养护 80%</span></div></div>
+            <div><div style="font:700 42px var(--mono)">76%</div>
+              <div style="color:var(--muted);font-size:12.5px;margin-top:2px">电源供电 · 充电至 80% 停止</div></div>
+          </div>
+          <div class="hero-body" style="grid-template-columns:1fr 210px;margin-top:20px">
+            <div class="rows" style="border:0">
+              <div class="row"><div>临时充满一次<button class="help" data-tip="充满后自动恢复养护上限。">?</button></div><button class="btn ghost" id="fullOnceBtn">开始</button></div>
+              <div class="row"><div>开盖开机</div><button class="switch" role="switch" aria-checked="true" data-name="开盖开机"></button></div>
+            </div>
+            <div class="pills" id="chargeLimitSeg">
+              <button>60%</button><button class="active">80% 养护</button><button>100% 充满</button>
+            </div>
+          </div>
+        </div>
+        <div class="sect"><h2>用电统计</h2><span class="mono">近 24h*</span></div>
+        <div class="telepanel" style="padding:8px 6px 2px"><canvas data-spark="batt" style="width:100%;height:110px;display:block"></canvas></div>
+      </section>
+      <section class="mpage" id="mpage-av">
+        <div class="hero-panel">
+          <div class="hero-head"><div><h2>杜比音效</h2><div class="sub">多种模式，提升听觉体验</div></div>
+            <button class="switch" role="switch" aria-checked="true" data-name="杜比音效" style="margin-left:auto"></button></div>
+          <div class="hero-body">
+            <div class="rings-viz"><div class="ring-c ring1"><div class="ring-c ring2"><div class="ring-c ring3">♪</div></div></div></div>
+            <div class="pills" id="dolbySeg">
+              <button>电影</button><button>音乐</button><button>游戏</button><button>语音</button><button class="active">个性化</button>
+            </div>
+          </div>
+        </div>
+        <div class="rows">
+          <div class="row"><div>超级分辨率<button class="help" data-tip="对视频内容做 AI 超分，仅支持的播放器生效。">?</button></div><button class="switch" role="switch" aria-checked="false" data-name="超级分辨率"></button></div>
+          <div class="row"><div>扬声器降噪</div><button class="switch" role="switch" aria-checked="false" data-name="扬声器降噪"></button></div>
+        </div>
+      </section>
+      <section class="mpage" id="mpage-hardware">
+        <div class="hero-panel">
+          <div class="hero-head"><div><h2>本机配置</h2></div>
+            <span style="margin-left:auto;display:flex;gap:6px">
+              <button class="btn ghost" id="hwCopy" title="复制配置">⧉</button>
+              <button class="btn ghost" id="hwEye" title="隐藏/显示">◉</button></span></div>
+          <div class="hwlist" id="hwList" style="margin-top:10px">
+            <div class="hwitem"><div class="tile" style="background:color-mix(in srgb,#4cc2ff 18%,transparent);color:#2b8fc7">▦</div>
+              <div><div class="lab">处理器</div><div class="model">12th Gen Intel(R) Core(TM) i5-12500H</div>
+              <div class="spec">12 核（4 性能核 + 8 能效核）· 16 线程 · 基准 2.50 GHz</div></div></div>
+            <div class="hwitem"><div class="tile" style="background:color-mix(in srgb,#b083f0 18%,transparent);color:#8b5fd6">▤</div>
+              <div><div class="lab">内存</div><div class="model">16 GB LPDDR5</div>
+              <div class="spec">4800 MT/s · 板载</div></div></div>
+            <div class="hwitem"><div class="tile" style="background:color-mix(in srgb,#e8a33d 20%,transparent);color:#b97a1e">▣</div>
+              <div><div class="lab">存储</div><div class="model">Micron MTFDKBA512TFH</div>
+              <div class="spec">477 GB · SSD (NVMe) · C: D:</div></div></div>
+            <div class="hwitem"><div class="tile" style="background:color-mix(in srgb,#e8a33d 20%,transparent);color:#b97a1e">▣</div>
+              <div><div class="lab">存储</div><div class="model">Samsung SSD 970 EVO Plus 500GB</div>
+              <div class="spec">466 GB · SSD (NVMe) · E:</div></div></div>
+            <div class="hwitem"><div class="tile" style="background:color-mix(in srgb,#3fb96f 18%,transparent);color:#27854e">⌘</div>
+              <div><div class="lab">Wi-Fi</div><div class="model">Intel(R) Wi-Fi 6 AX201 160MHz</div>
+              <div class="spec">WLAN · 293 Mbps</div></div></div>
+            <div class="hwitem"><div class="tile" style="background:color-mix(in srgb,#e5534b 16%,transparent);color:#c23b34">▩</div>
+              <div><div class="lab">显卡</div><div class="model">Intel(R) Iris(R) Xe Graphics</div>
+              <div class="spec">0.1 GB 专用显存</div></div></div>
+            <div class="hwitem"><div class="tile" style="background:color-mix(in srgb,#7ba23f 20%,transparent);color:#5d7d2c">▭</div>
+              <div><div class="lab">电池</div><div class="model">SMP · L21M4PD6</div>
+              <div class="spec">设计容量 62 Wh · 健康度 90%</div></div></div>
+          </div>
+        </div>
+      </section>
+      <section class="mpage" id="mpage-cleanup">
+        <div class="hero-panel">
+          <div class="hero-head"><div><h2>清理</h2><div class="sub">扫描后勾选，删除到回收站</div></div>
+            <button class="help" data-tip="不会静默删除；回收站中的文件可恢复。">?</button>
+            <button class="btn" id="scanBtn" style="margin-left:auto">开始扫描</button></div>
+          <div class="clean-grid" style="margin-top:16px">
+            <div style="display:grid;place-items:center;position:relative">
+              <canvas id="cleanDonut" width="190" height="190" style="width:190px;height:190px"></canvas>
+              <div style="position:absolute;text-align:center"><div style="font:700 21px var(--mono)" id="cleanTotal">—</div>
+              <div style="color:var(--muted);font-size:11.5px">可清理*</div></div>
+            </div>
+            <div class="rows" id="cleanList" style="border:0">
+              <div class="row"><div style="color:var(--muted)">尚未扫描</div></div>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:14px">
+            <button class="btn" id="cleanBtn" disabled style="opacity:.45">删除所选到回收站</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="side">
+      <section><h2>事件日志</h2><div class="log" id="log"></div></section>
+      <section><h2>常驻行为</h2>
+        <div class="kv"><span>开机自启（daemon）</span><b>on</b></div>
+        <div class="kv"><span>关闭窗口</span><b>隐藏到托盘</b></div>
+        <div class="kv"><span>窗口隐藏时采样</span><b>5s / 事件驱动</b></div>
+        <div class="kv"><span>自身占用（示例）</span><b>0.1% · 18 MB</b></div>
+        <div class="rows" style="margin-top:10px">
+          <div class="row"><div>模式切换 OSD</div><button class="switch" role="switch" aria-checked="true" data-name="模式切换 OSD"></button></div>
+          <div class="row"><div>阈值告警通知<button class="help" data-tip="仅内存/温度持续超限时提醒，单次尖峰不打扰。阈值在设置 → 通知。">?</button></div><button class="switch" role="switch" aria-checked="true" data-name="阈值告警通知"></button></div>
+          <div class="row"><div>采样间隔</div><div class="seg" id="sampleSeg"><button data-s="1" class="active">1s</button><button data-s="5">5s</button><button data-s="0">暂停</button></div></div>
+        </div>
+      </section>
+    </aside>
+  </div>
+  <section class="settings-page" id="settingsPage">
+    <nav class="setnav" id="setNav">
+      <button id="backBtn" style="margin-bottom:12px">‹ 返回概览</button>
+      <button data-g="general" class="active">通用</button>
+      <button data-g="appearance">外观</button>
+      <button data-g="tray">托盘与组件</button>
+      <button data-g="sampling">采样与数据</button>
+      <button data-g="notify">通知</button>
+      <button data-g="about">关于</button>
+    </nav>
+    <div class="setmain">
+      <div class="setgroup show" data-group="general"><h2>通用</h2><div class="rows">
+        <div class="row"><div>开机自启<button class="help" data-tip="登录后自动启动 daemon（托盘常驻），不打开主窗口。">?</button></div><button class="switch" role="switch" aria-checked="true" data-name="开机自启"></button></div>
+        <div class="row"><div>关闭窗口时<button class="help" data-tip="隐藏到托盘：UI 退出、daemon 继续；退出：全部停止，常驻功能失效。">?</button></div>
+          <div class="seg" id="closeSeg"><button class="active">隐藏到托盘</button><button>退出</button></div></div>
+        <div class="row"><div>全局快捷键</div><input type="text" value="Ctrl+Alt+T" size="11" aria-label="全局快捷键"></div>
+        <div class="row"><div>语言</div><select aria-label="语言"><option>简体中文</option><option>English</option></select></div>
+      </div></div>
+      <div class="setgroup" data-group="appearance"><h2>外观</h2><div class="rows">
+        <div class="row"><div>主题</div><div class="seg" id="themeSeg"><button data-t="system">跟随系统</button><button data-t="light">浅色</button><button data-t="dark" class="active">深色</button></div></div>
+        <div class="row"><div>强调色<button class="help" data-tip="默认跟随 Windows 系统强调色，这里可手动覆盖。">?</button></div>
+          <div class="swatches" id="swatches">
+            <button data-c="#4cc2ff" class="active" style="background:#4cc2ff" aria-label="蓝"></button>
+            <button data-c="#3fb96f" style="background:#3fb96f" aria-label="绿"></button>
+            <button data-c="#b083f0" style="background:#b083f0" aria-label="紫"></button>
+            <button data-c="#e8a33d" style="background:#e8a33d" aria-label="橙"></button>
+          </div></div>
+        <div class="row"><div>Mica 材质</div><button class="switch" role="switch" aria-checked="true" data-name="Mica 材质"></button></div>
+        <div class="row"><div>界面动画<button class="help" data-tip="关闭后图表按采样间隔阶梯刷新。系统开启「减少动态效果」时自动关闭。">?</button></div><button class="switch" role="switch" aria-checked="true" data-name="界面动画" id="animSwitch"></button></div>
+      </div></div>
+      <div class="setgroup" data-group="tray"><h2>托盘与组件</h2><div class="rows">
+        <div class="row"><div>托盘图标样式<button class="help" data-tip="走势 / 占比 / 数字 / 静态图标；占用 ≥80% 转琥珀色。">?</button></div>
+          <div class="seg"><button class="active">走势</button><button>占比</button><button>数字</button><button>图标</button></div></div>
+        <div class="row"><div>悬停读数卡片</div><button class="switch" role="switch" aria-checked="true" data-name="悬停读数卡片"></button></div>
+        <div class="row"><div>桌面监控</div><button class="switch" role="switch" aria-checked="false" data-name="桌面监控"></button></div>
+        <div class="row"><div>任务栏监控</div><button class="switch" role="switch" aria-checked="false" data-name="任务栏监控"></button></div>
+      </div></div>
+      <div class="setgroup" data-group="sampling"><h2>采样与数据</h2><div class="rows">
+        <div class="row"><div>刷新间隔<button class="help" data-tip="窗口隐藏时自动降为 5s 或事件驱动。">?</button></div>
+          <div class="seg" id="sampleSeg2"><button data-s="0.5">0.5s</button><button data-s="1" class="active">1s</button><button data-s="2">2s</button><button data-s="5">5s</button></div></div>
+        <div class="row"><div>历史保留</div><select aria-label="历史保留"><option>7 天</option><option selected>30 天</option><option>90 天</option></select></div>
+        <div class="row"><div>记录进程排行<button class="help" data-tip="用于历史回看占用最高的进程。只存本机。">?</button></div><button class="switch" role="switch" aria-checked="true" data-name="记录进程排行"></button></div>
+      </div></div>
+      <div class="setgroup" data-group="notify"><h2>通知</h2><div class="rows">
+        <div class="row"><div>模式切换 OSD</div><button class="switch" role="switch" aria-checked="true" data-name="模式切换 OSD"></button></div>
+        <div class="row"><div>阈值告警</div><button class="switch" role="switch" aria-checked="true" data-name="阈值告警"></button></div>
+        <div class="row"><div>内存阈值</div><input type="text" value="92%" size="6" aria-label="内存阈值"></div>
+        <div class="row"><div>温度阈值</div><input type="text" value="95°C" size="6" aria-label="温度阈值"></div>
+      </div></div>
+      <div class="setgroup" data-group="about"><h2>关于</h2><div class="rows">
+        <div class="row"><div>版本</div><span class="val">0.x · rust</span></div>
+        <div class="row"><div>daemon</div><span class="val">running · pid 4820*</span></div>
+        <div class="row"><div>配置文件</div><button class="btn ghost" data-soon="打开配置目录">打开目录</button></div>
+        <div class="row"><div>日志</div><button class="btn ghost" data-soon="导出日志">导出</button></div>
+      </div></div>
+    </div>
+  </section>
+</div>
+<div class="hidden-note" id="hiddenNote"><b>窗口已隐藏到托盘。</b> daemon 继续运行（模式同步、断网恢复、阈值告警不受影响），UI 进程可退出以省内存。点托盘图标或全局快捷键唤回；彻底退出走托盘右键菜单，并二次确认。
+  <div style="margin-top:12px"><button class="btn" id="reopenBtn">从托盘唤回窗口</button></div></div>
+
+<div class="surfaces">
+  <section class="surface"><h2>界面一 · 托盘飞出面板（主入口）</h2>
+    <p>左键托盘图标弹出。</p>
+    <div class="taskbar"><span class="mono" style="color:var(--faint);font-size:11px">taskbar</span><div class="sp"></div>
+      <button class="trayicon" id="trayBtn" aria-label="ThinkBook Lite 托盘图标"><span class="mark">T</span><span class="pip"></span></button>
+      <span class="mono" style="color:var(--muted);font-size:11px">13:43</span></div>
+    <div class="flyout" id="flyout">
+      <div class="fh"><b>ThinkBook Lite</b><span id="flyState">野兽 · AC · 电池 76%</span></div>
+      <div class="flygrid" id="flyModes"><button data-mode="节能">节能</button><button data-mode="均衡">均衡</button><button data-mode="野兽" class="active">野兽</button></div>
+      <div class="flyrow"><span>CPU / 温度</span><b id="flyCpu">21% · 75°C</b></div>
+      <div class="flyrow"><span>内存</span><b style="color:var(--amber)">14.9/15.7 GB · 95%</b></div>
+      <div class="flyrow"><span>充电养护（上限 80%）</span><b>on</b></div>
+      <div class="flyrow"><span>智能续航</span><b id="flyEndurance">off</b></div>
+      <div style="display:flex;gap:8px;margin-top:12px"><button class="btn ghost" id="flyOpen" style="flex:1">打开主窗口</button><button class="btn ghost" id="flyQuit">退出…</button></div>
+    </div>
+  </section>
+  <section class="surface"><h2>界面二 · OSD（只报变化，不打扰）</h2>
+    <p>切模式 / 阈值告警时显示 1.5 秒。</p>
+    <button class="btn ghost" id="osdDemo">演示一次 OSD</button>
+    <div class="osd" id="osd"><div class="ic" id="osdIcon">兽</div><div><b id="osdTitle">野兽模式</b><span id="osdSub">功耗上限 ~27W · AC 接入</span></div></div>
+    
+  </section>
+</div>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-label="详情">
+  <div style="display:flex;align-items:center"><h2 id="drawerTitle">详情</h2>
+  <button class="btn ghost" id="drawerClose" style="margin-left:auto">✕</button></div>
+  <canvas id="drawerChart"></canvas>
+  <div class="rows" id="drawerRows"></div>
+</aside>
+<div class="palette" id="palette" role="dialog" aria-label="命令面板">
+  <input id="paletteInput" placeholder="搜索设置或动作">
+  <div class="acts" id="paletteActs"></div>
+</div>
+<div class="toast" id="toast"><span id="toastText"></span><button id="toastUndo">撤销</button></div>
+
+<script>
+document.documentElement.dataset.theme='dark';
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const now=()=>new Date().toTimeString().slice(0,8);
+const logEl=$('#log');
+function log(cls,msg){ const d=document.createElement('div');
+  d.innerHTML=`<span class="t">${now()}</span> <span class="${cls}">${msg}</span>`;
+  logEl.appendChild(d); logEl.scrollTop=logEl.scrollHeight; }
+[['ok','daemon started · config loaded'],
+ ['acc','mode: 野兽 (source: Fn+Q)'],
+ ['','ac: plugged · battery 76% · limit 80%'],
+ ['warn','mem: 95% for 12m · no auto action'],
+ ['','net: link up · recovery armed'],
+ ['','ui: window shown · sample 1s']].forEach(([c,m])=>log(c,m));
+
+let toastTimer,undoFn=null;
+function toast(msg,undo){ $('#toastText').textContent=msg; undoFn=undo||null;
+  $('#toastUndo').style.display=undo?'':'none'; $('#toast').classList.add('show');
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),4200); }
+$('#toastUndo').onclick=()=>{ if(undoFn)undoFn(); $('#toast').classList.remove('show'); };
+
+const modeW={'节能':'~12W','均衡':'~20W','野兽':'~27W'};
+let currentMode='野兽', osdTimer;
+function showOSD(m){ $('#osdIcon').textContent=m[0]; $('#osdTitle').textContent=m+'模式';
+  $('#osdSub').textContent='功耗上限 '+modeW[m]+' · AC 接入';
+  $('#osd').classList.add('show'); clearTimeout(osdTimer);
+  osdTimer=setTimeout(()=>$('#osd').classList.remove('show'),1800); }
+function setMode(m,source='ui',announce=true){ const prev=currentMode; if(prev===m&&announce)return;
+  currentMode=m;
+  $$('#modeGrid .mode').forEach(b=>b.classList.toggle('active',b.dataset.mode===m));
+  $$('#flyModes button').forEach(b=>b.classList.toggle('active',b.dataset.mode===m));
+  $('#flyState').textContent=m+' · AC · 电池 76%';
+  log('acc',`mode: ${prev} → ${m} (source: ${source})`);
+  if(announce){ showOSD(m); toast('已切换到'+m+'模式（原型演示）',()=>setMode(prev,'undo',false)); } }
+$$('#modeGrid .mode').forEach(b=>b.onclick=()=>setMode(b.dataset.mode,'ui'));
+$$('#flyModes button').forEach(b=>b.onclick=()=>setMode(b.dataset.mode,'tray'));
+document.addEventListener('keydown',e=>{ const m={'1':'节能','2':'均衡','3':'野兽'}[e.key];
+  if(m&&!e.ctrlKey&&!e.metaKey) setMode(m,'hotkey'); });
+$('#osdDemo').onclick=()=>showOSD(currentMode);
+
+$$('.switch').forEach(el=>el.onclick=()=>{ const v=el.getAttribute('aria-checked')!=='true';
+  el.setAttribute('aria-checked',v);
+  log('',`setting: ${el.dataset.name} = ${v?'on':'off'}`);
+  if(el.dataset.name==='智能续航') $('#flyEndurance').textContent=v?'on':'off';
+  toast(el.dataset.name+'已'+(v?'开启':'关闭')+'（原型演示）',
+    ()=>{ el.setAttribute('aria-checked',!v);
+      if(el.dataset.name==='智能续航') $('#flyEndurance').textContent=!v?'on':'off'; }); });
+
+$$('[data-nav]').forEach(n=>n.onclick=()=>toast(n.dataset.nav+'页：沿用同一套密度与控件（原型未展开）'));
+$$('[data-detail]').forEach(el=>el.onclick=()=>toast(el.dataset.detail+' 详情：长趋势 + 占用进程 + 传感器原始值'));
+$('#memBtn').onclick=$('#memCard').onclick=()=>toast('内存详情：进程排行 + 结束进程（二次确认）');
+$('#diagBtn').onclick=()=>{ log('','net diag: gateway ok · dns ok · proxy ok · wan ok');
+  toast('网络诊断完成：四步全通（原型演示）'); };
+
+/* cores (sample) */
+const coreLoad=[38,24,18,12,29,16,21,9];
+const coresHtml=coreLoad.map((v,i)=>
+ `<div class="core">C${i} ${v}%<div class="bar"><i style="width:${v}%"></i></div></div>`).join('');
+$('#cores').innerHTML=coresHtml;
+const _cp=$('#coresPerf'); if(_cp)_cp.innerHTML=coresHtml;
+
+/* sampling */
+let sampleSec=1,tickTimer=null;
+function tick(){ if(document.hidden)return;
+  const cpu=18+Math.round(Math.random()*9), gpu=31+Math.round(Math.random()*11);
+  document.querySelector('[data-live="cpu"]').innerHTML=cpu+'<small>%</small>';
+  document.querySelector('[data-live="gpu"]').innerHTML=gpu+'<small>%</small>';
+  $('#flyCpu').textContent=cpu+'% · 75°C'; }
+function armTick(){ clearInterval(tickTimer);
+  $('#tickState').textContent=sampleSec?`live · ${sampleSec}s`:'paused';
+  $('#sampleState').textContent=sampleSec?`${sampleSec}s（窗口可见）`:'已暂停';
+  if(sampleSec&&!matchMedia('(prefers-reduced-motion: reduce)').matches)
+    tickTimer=setInterval(tick,sampleSec*1000); }
+$$('#sampleSeg button').forEach(b=>b.onclick=()=>{
+  $$('#sampleSeg button').forEach(x=>x.classList.toggle('active',x===b));
+  sampleSec=+b.dataset.s; armTick();
+  log('',`sample interval = ${sampleSec?sampleSec+'s':'paused'}`); });
+armTick();
+
+/* tray + close-to-tray */
+$('#trayBtn').onclick=()=>$('#flyout').classList.toggle('show');
+$('#flyOpen').onclick=()=>{ $('#appWindow').style.display=''; $('#hiddenNote').classList.remove('show');
+  log('','ui: window shown from tray'); window.scrollTo({top:0,behavior:'smooth'}); };
+$('#flyQuit').onclick=()=>toast('退出会停止 daemon 与全部常驻功能，需二次确认（原型未执行）');
+$('#closeBtn').onclick=()=>{ $('#appWindow').style.display='none';
+  $('#hiddenNote').classList.add('show'); $('#flyout').classList.add('show');
+  log('','ui: hidden to tray · daemon continues · sample 5s');
+  $('#hiddenNote').scrollIntoView({behavior:'smooth',block:'center'}); };
+$('#reopenBtn').onclick=()=>$('#flyOpen').click();
+
+/* v2.1: settings page + unified telemetry chart */
+let animOn=!matchMedia('(prefers-reduced-motion: reduce)').matches;
+$('#settingsNav').onclick=()=>{ document.querySelector('.shell').style.display='none';
+  $('#settingsPage').classList.add('show'); };
+$('#backBtn').onclick=()=>{ $('#settingsPage').classList.remove('show');
+  document.querySelector('.shell').style.display=''; resizeTele(); };
+$('#setNav').addEventListener('click',e=>{ const b=e.target.closest('button[data-g]'); if(!b)return;
+  $$('#setNav button[data-g]').forEach(x=>x.classList.toggle('active',x===b));
+  $$('.setgroup').forEach(g=>g.classList.toggle('show',g.dataset.group===b.dataset.g)); });
+$$('#themeSeg button').forEach(b=>b.onclick=()=>{
+  $$('#themeSeg button').forEach(x=>x.classList.toggle('active',x===b));
+  document.documentElement.dataset.theme =
+    'dark';
+  log('','theme = '+b.dataset.t); });
+$$('#swatches button').forEach(b=>b.onclick=()=>{
+  $$('#swatches button').forEach(x=>x.classList.toggle('active',x===b));
+  document.documentElement.style.setProperty('--accent',b.dataset.c); });
+$$('#closeSeg button').forEach(b=>b.onclick=()=>{
+  $$('#closeSeg button').forEach(x=>x.classList.toggle('active',x===b)); });
+$$('[data-soon]').forEach(el=>el.onclick=()=>toast(el.dataset.soon+'（原型未展开）'));
+const animSw=$('#animSwitch');
+if(animSw){ if(!animOn)animSw.setAttribute('aria-checked','false');
+  animSw.addEventListener('click',()=>{ animOn=animSw.getAttribute('aria-checked')==='true'; }); }
+
+const tSeries={cpu:[],mem:[],gpu:[],net:[],disk:[]};
+const tBase={cpu:21,mem:95,gpu:36,net:22,disk:9};
+const tColor={cpu:'#4cc2ff',mem:'#e8a33d',gpu:'#b083f0',net:'#3fb96f',disk:'#e8a33d'};
+const tShow={cpu:true,mem:true,gpu:true,net:true};
+Object.keys(tSeries).forEach(k=>{ for(let i=0;i<90;i++)
+  tSeries[k].push(Math.max(2,Math.min(99,tBase[k]+Math.sin(i/7+k.length)*7+(Math.random()-.5)*9))); });
+$$('#legend button').forEach(b=>b.onclick=()=>{ const k=b.dataset.series;
+  tShow[k]=!tShow[k]; b.classList.toggle('off',!tShow[k]); });
+function fitCv(cv){ const r=cv.getBoundingClientRect(),d=devicePixelRatio||1;
+  if(r.width>0){ cv.width=r.width*d; cv.height=r.height*d; } }
+function resizeTele(){ $$('canvas[data-spark]').forEach(fitCv); }
+function drawLine(ctx,data,W,H,color,fill){ const x=i=>i/(data.length-1)*W, y=v=>H-3-(v/100)*(H-10);
+  ctx.beginPath(); data.forEach((v,i)=>i?ctx.lineTo(x(i),y(v)):ctx.moveTo(x(i),y(v)));
+  ctx.strokeStyle=color; ctx.lineWidth=1.7*(devicePixelRatio||1); ctx.stroke();
+  if(fill){ ctx.lineTo(W,H); ctx.lineTo(0,H); ctx.closePath();
+    const g=ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0,color+'44'); g.addColorStop(1,color+'00');
+    ctx.fillStyle=g; ctx.fill(); } }
+let lastPush=0;
+function teleFrame(ts){ requestAnimationFrame(teleFrame);
+  if(document.hidden)return;
+  $$('canvas[data-spark]').forEach(s=>{ if(s.offsetParent===null)return;
+    const ctx=s.getContext('2d'); ctx.clearRect(0,0,s.width,s.height);
+    drawLine(ctx,tSeries[s.dataset.spark],s.width,s.height,tColor[s.dataset.spark],false); });
+  if(animOn&&ts-lastPush>160){ lastPush=ts;
+    Object.keys(tSeries).forEach(k=>{ const s=tSeries[k];
+      const target=tBase[k]+(Math.random()-.5)*14;
+      s.push(Math.max(2,Math.min(99,s[s.length-1]+(target-s[s.length-1])*.08+(Math.random()-.5)*2.4)));
+      s.shift(); }); } }
+$$('#sampleSeg2 button').forEach(b=>b.onclick=()=>{
+  $$('#sampleSeg2 button').forEach(x=>x.classList.toggle('active',x===b));
+  sampleSec=parseFloat(b.dataset.s); armTick();
+  log('',`sample interval = ${sampleSec}s`); });
+resizeTele(); addEventListener('resize',resizeTele); requestAnimationFrame(teleFrame);
+
+/* v2.3: pages, drawer, palette, battery series */
+tSeries.batt=[]; tBase.batt=76; tColor.batt='#3fb96f';
+for(let i=0;i<90;i++)tSeries.batt.push(76+Math.sin(i/16)*6+(Math.random()-.5)*1.6);
+function goPage(p){ $$('.mpage').forEach(s=>s.classList.toggle('show',s.id==='mpage-'+p));
+  $$('.nav[data-page]').forEach(n=>n.classList.toggle('active',n.dataset.page===p));
+  resizeTele(); }
+$$('.nav[data-page]').forEach(n=>n.onclick=()=>goPage(n.dataset.page));
+$('#battCard').onclick=()=>goPage('power');
+$$('#perfModeSeg button').forEach(b=>b.onclick=()=>setMode(b.dataset.mode,'ui'));
+const _setMode=setMode;
+setMode=function(m,src,ann){ _setMode(m,src,ann);
+  $$('#perfModeSeg button').forEach(b=>b.classList.toggle('active',b.dataset.mode===m)); };
+['chargeLimitSeg','dolbySeg'].forEach(id=>{ const el=document.getElementById(id); if(!el)return;
+  el.addEventListener('click',e=>{ const b=e.target.closest('button'); if(!b)return;
+    [...el.children].forEach(x=>x.classList.toggle('active',x===b));
+    log('',id+' = '+b.textContent); toast('已设为 '+b.textContent); }); });
+$('#fullOnceBtn').onclick=()=>{ log('','battery: charge to 100% once');
+  toast('临时充满已开始，充满后恢复 80% 上限'); };
+function runDiag(){ const box=$('#diagSteps'); goPage('network');
+  box.classList.add('show'); box.innerHTML='';
+  ['gateway','dns','proxy','wan'].forEach((s,i)=>setTimeout(()=>{
+    box.innerHTML+=`<div>${s} <span class="ok">ok</span></div>`; },260*(i+1)));
+  setTimeout(()=>log('','net diag ok x4'),260*4+80); }
+$('#diagBtn').onclick=runDiag; $('#diagBtn2').onclick=runDiag;
+const cleanItems=[['临时文件','1.24 GB'],['更新缓存','860 MB'],['回收站','312 MB'],['日志','48 MB']];
+$('#scanBtn').onclick=()=>{ const list=$('#cleanList');
+  list.innerHTML=cleanItems.map(([n,s],i)=>
+   `<label class="cleanrow"><input type="checkbox" data-clean="${i}"> ${n}<span class="sz">${s}*</span></label>`).join('');
+  const btn=$('#cleanBtn');
+  list.addEventListener('change',()=>{ const n=list.querySelectorAll('input:checked').length;
+    btn.disabled=!n; btn.style.opacity=n?1:.45;
+    btn.textContent=n?`删除所选 ${n} 项到回收站`:'删除所选到回收站'; }); };
+$('#cleanBtn').onclick=()=>{ const n=$('#cleanList').querySelectorAll('input:checked').length;
+  log('warn',`cleanup: ${n} categories -> recycle bin`);
+  toast(`已删除 ${n} 类到回收站（原型演示）`); };
+/* drawer */
+const drawerData={CPU:['cpu',[['频率','1.9 GHz'],['温度','75°C'],['功耗','27 W'],['风扇','—']]],
+ GPU:['gpu',[['引擎','3D'],['占用','36%']]],
+ '磁盘':['disk',[['速率','7.0 MB/s'],['活动','2%'],['SMART','—']]],
+ '网络':['net',[['下行','19 KB/s'],['上行','43 KB/s'],['状态','UP']]],
+ MEM:['mem',[['已用','14.9 GB'],['总量','15.7 GB'],['可用','~0.8 GB']]]};
+let drawerKey='cpu';
+function openDrawer(name){ const d=drawerData[name]; if(!d)return; drawerKey=d[0];
+  $('#drawerTitle').textContent=name;
+  $('#drawerRows').innerHTML=d[1].map(([k,v])=>
+   `<div class="row"><div>${k}</div><span class="val">${v}</span></div>`).join('');
+  $('#drawer').classList.add('show'); $('#scrim').classList.add('show');
+  fitCv($('#drawerChart')); }
+function closeDrawer(){ $('#drawer').classList.remove('show');
+  $('#scrim').classList.remove('show'); $('#palette').classList.remove('show'); }
+$$('[data-detail]').forEach(el=>el.onclick=()=>openDrawer(el.dataset.detail));
+$('#memBtn').onclick=()=>openDrawer('MEM');
+$('#memCard').onclick=()=>openDrawer('MEM');
+$('#drawerClose').onclick=closeDrawer; $('#scrim').onclick=closeDrawer;
+/* palette */
+const actions=[['切换到野兽模式','性能',()=>setMode('野兽','palette')],
+ ['切换到均衡模式','性能',()=>setMode('均衡','palette')],
+ ['切换到节能模式','性能',()=>setMode('节能','palette')],
+ ['打开电源与电池','页面',()=>goPage('power')],
+ ['打开设置','页面',()=>$('#settingsNav').click()],
+ ['网络诊断','网络',()=>runDiag()],
+ ['临时充满一次','电源',()=>$('#fullOnceBtn').click()],
+ ['清理扫描','维护',()=>{goPage('cleanup');$('#scanBtn').click();}]];
+function renderActs(q=''){ const list=actions.filter(a=>a[0].includes(q));
+  $('#paletteActs').innerHTML=list.length?list.map(a=>
+   `<button data-i="${actions.indexOf(a)}">${a[0]}<span>${a[1]}</span></button>`).join('')
+   :'<div style="padding:13px;color:var(--muted);font-size:13px">无匹配动作</div>';
+  $$('#paletteActs button').forEach(b=>b.onclick=()=>{ closeDrawer(); actions[+b.dataset.i][2](); }); }
+function openPalette(){ renderActs(); $('#palette').classList.add('show');
+  $('#scrim').classList.add('show'); $('#paletteInput').value='';
+  setTimeout(()=>$('#paletteInput').focus(),30); }
+const _sb=$('#searchBtn'); if(_sb)_sb.onclick=openPalette;
+$('#paletteInput').oninput=e=>renderActs(e.target.value.trim());
+document.addEventListener('keydown',e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); }
+  if(e.ctrlKey&&e.key===','){ e.preventDefault(); $('#settingsNav').click(); }
+  if(e.key==='Escape')closeDrawer(); });
+/* drawer chart in animation loop */
+setInterval(()=>{ const cv=$('#drawerChart');
+  if(!cv||!$('#drawer').classList.contains('show'))return;
+  const ctx=cv.getContext('2d'); ctx.clearRect(0,0,cv.width,cv.height);
+  drawLine(ctx,tSeries[drawerKey],cv.width,cv.height,tColor[drawerKey],true); },180);
+
+/* v2.4 rich subpages */
+const modeAngle={'节能':-62,'均衡':0,'野兽':62};
+const modeDesc={'节能':'续航优先，风扇最安静','均衡':'性能与噪声平衡，日常推荐','野兽':'最大限度发挥性能，温度和噪声相应提高'};
+const _sm2=setMode;
+setMode=function(m,src,ann){ _sm2(m,src,ann);
+  const n=$('#gaugeNeedle'); if(n)n.style.transform=`rotate(${modeAngle[m]}deg)`;
+  const gl=$('#gaugeLabel'); if(gl)gl.textContent=m+' · '+modeW[m]+'*';
+  const md=$('#modeDesc'); if(md)md.textContent=modeDesc[m];
+  $$('#perfModeSeg button').forEach(b=>b.classList.toggle('active',b.dataset.mode===m)); };
+setMode(currentMode,'init',false);
+const diagItems=[['▣','网络硬件','网络硬件正常'],['⌘','路由器','服务与设置'],
+ ['◎','IP 地址','错误 / 冲突 / 异常'],['⛨','本地配置安全','hosts 文件'],
+ ['⌗','网络代理','是否配置 · 是否正常'],['◐','上网流畅度','设备与网络']];
+function renderDiag(state){ const el=$('#diagList'); if(!el)return;
+  el.innerHTML=diagItems.map(([ic,n,d],i)=>
+   `<div class="diagitem ${state[i]||''}"><span class="ic">${ic}</span><span>${n}</span>
+    <span class="d">${d}</span><span class="st">${state[i]==='ok'?'✓':''}</span></div>`).join(''); }
+renderDiag([]);
+runDiag=function(){ goPage('network'); const state=[];
+  diagItems.forEach((_,i)=>{ setTimeout(()=>{ state[i]='run'; renderDiag(state); },420*i);
+    setTimeout(()=>{ state[i]='ok'; renderDiag(state);
+      if(i===diagItems.length-1){ log('','net diag ok x6'); toast('网络诊断完成：全部正常'); } },420*i+380); }); };
+$('#diagBtn').onclick=runDiag; $('#diagBtn2').onclick=runDiag;
+$('#hwEye').onclick=()=>$('#hwList').classList.toggle('hw-hidden');
+$('#hwCopy').onclick=async()=>{ const text=[...document.querySelectorAll('#hwList .hwitem')]
+  .map(el=>el.innerText.replace(/\n+/g,' · ')).join('\n');
+  try{ await navigator.clipboard.writeText(text); toast('配置已复制'); }
+  catch(e){ toast('复制失败，浏览器未授权'); } };
+function drawDonut(parts){ const cv=$('#cleanDonut'); if(!cv)return;
+  const ctx=cv.getContext('2d'),cols=['#4cc2ff','#b083f0','#e8a33d','#3fb96f'];
+  const total=parts.reduce((a,b)=>a+b,0); let a=-Math.PI/2;
+  ctx.clearRect(0,0,190,190);
+  if(!total){ ctx.beginPath(); ctx.arc(95,95,74,0,7);
+    ctx.strokeStyle='rgba(127,140,155,.25)'; ctx.lineWidth=22; ctx.stroke(); return; }
+  parts.forEach((v,i)=>{ const sweep=v/total*Math.PI*2;
+    ctx.beginPath(); ctx.arc(95,95,74,a+0.03,a+sweep-0.03);
+    ctx.strokeStyle=cols[i%4]; ctx.lineWidth=22; ctx.stroke(); a+=sweep; }); }
+drawDonut([]);
+const _scan=$('#scanBtn').onclick;
+$('#scanBtn').onclick=()=>{ _scan&&_scan();
+  drawDonut([1.24,0.86,0.31,0.05]); $('#cleanTotal').textContent='2.46 GB'; };
+</script>
+</body>
+</html>

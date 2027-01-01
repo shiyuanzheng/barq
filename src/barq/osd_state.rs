@@ -1,44 +1,90 @@
-//! OSD state: borderless always-on-top pill, ~1.5s, reports changes only.
-//! B-class migration: egui viewport replaced by GPUI PopUp window managed
-//! from BarqApp. This module holds only the state + queue (no rendering).
+//! OSD state: borderless always-on-top pill, configurable duration/opacity/position,
+//! click-through & non-activating. Supports in-place updates on rapid triggers.
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 pub struct OsdState {
+    pub seq: u64,
     pub title: String,
     pub sub: String,
     pub glyph: String,
     pub until: Instant,
+    pub opacity: f32,
+    pub position: String,
 }
 
 static OSD: Mutex<Option<OsdState>> = Mutex::new(None);
+static OSD_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Queue an OSD (any thread).
+/// Configured OSD display duration in milliseconds (default 1500ms, clamped 800..=5000ms).
+pub fn osd_duration_ms() -> u64 {
+    crate::settings::get_u64("osd_duration_ms", 1500).clamp(800, 5000)
+}
+
+/// Configured OSD opacity 0.45..=1.0 (default 0.92).
+pub fn osd_opacity() -> f32 {
+    (crate::settings::get_u64("osd_opacity_pct", 92).clamp(45, 100) as f32) / 100.0
+}
+
+/// Configured OSD position key: "tl" | "tr" | "bl" | "br" | "tc" | "bc" (default "bc").
+pub fn osd_position() -> String {
+    match crate::settings::get("osd_position").as_deref() {
+        Some("tl") => "tl".into(),
+        Some("tr") => "tr".into(),
+        Some("bl") => "bl".into(),
+        Some("br") => "br".into(),
+        Some("tc") => "tc".into(),
+        _ => "bc".into(),
+    }
+}
+
+/// Queue an OSD (any thread) using current user settings.
 pub fn show(title: impl Into<String>, sub: impl Into<String>, glyph: impl Into<String>) {
+    let seq = OSD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dur = Duration::from_millis(osd_duration_ms());
     *OSD.lock().unwrap_or_else(|e| e.into_inner()) = Some(OsdState {
+        seq,
         title: title.into(),
         sub: sub.into(),
         glyph: glyph.into(),
-        until: Instant::now() + Duration::from_millis(1500),
+        until: Instant::now() + dur,
+        opacity: osd_opacity(),
+        position: osd_position(),
     });
+    crate::tray::wake_ui();
+}
+
+/// Show an instant preview OSD (ignores the "osd" enabled switch so users can preview before toggling).
+pub fn show_preview() {
+    let pl1 = crate::monitor::pl1_watts();
+    let power = if pl1.is_finite() {
+        format!("PL1 {:.0}W 实测", pl1)
+    } else {
+        "外观与位置预览".to_string()
+    };
+    show("均衡模式", format!("{power} · OSD 预览"), "衡");
 }
 
 /// Whether an OSD is waiting to be shown/expired.
 pub fn pending() -> bool {
-    OSD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.until > Instant::now()).unwrap_or(false)
+    OSD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.until > Instant::now())
+        .unwrap_or(false)
 }
 
-/// Take the current OSD state if still pending (for rendering).
+/// Take a clone of the current OSD state if still pending (for rendering).
 pub fn take_pending() -> Option<OsdState> {
     let mut g = OSD.lock().unwrap_or_else(|e| e.into_inner());
     match g.as_ref() {
-        Some(s) if s.until > Instant::now() => Some(OsdState {
-            title: s.title.clone(),
-            sub: s.sub.clone(),
-            glyph: s.glyph.clone(),
-            until: s.until,
-        }),
-        Some(_) => { *g = None; None }
+        Some(s) if s.until > Instant::now() => Some(s.clone()),
+        Some(_) => {
+            *g = None;
+            None
+        }
         None => None,
     }
 }
@@ -56,11 +102,127 @@ pub fn show_mode(mode: &str, ac: bool) {
         "saving" => ("节能模式", "节"),
         "intelligent" => ("均衡模式", "衡"),
         "performance" => ("野兽模式", "兽"),
-        "geek" => ("极速模式", "极"),
         _ => return,
     };
     let pl1 = crate::monitor::pl1_watts();
-    let power = if pl1.is_finite() { format!("PL1 {:.0}W 实测", pl1) } else { "功耗上限 —".to_string() };
+    let power = if pl1.is_finite() {
+        format!("PL1 {:.0}W 实测", pl1)
+    } else {
+        "功耗上限 —".to_string()
+    };
     let acs = if ac { "AC 接入" } else { "电池供电" };
     show(name, format!("{power} · {acs}"), glyph);
+}
+
+/// Sensor OSD overlay configuration (independent of transient mode-switch OSD).
+#[derive(Clone, Debug)]
+pub struct SensorOsdConfig {
+    pub enabled: bool,
+    pub show_cpu_temp: bool,
+    pub show_cpu_power: bool,
+    pub show_cpu_load: bool,
+    pub show_gpu: bool,
+    pub show_mem: bool,
+    pub show_batt: bool,
+    pub show_net: bool,
+}
+
+pub fn sensor_osd_config() -> SensorOsdConfig {
+    use crate::settings::get_bool;
+    SensorOsdConfig {
+        enabled: get_bool("sensor_osd_on", false),
+        show_cpu_temp: get_bool("sensor_osd_cpu_temp", true),
+        show_cpu_power: get_bool("sensor_osd_cpu_power", true),
+        show_cpu_load: get_bool("sensor_osd_cpu_load", true),
+        show_gpu: get_bool("sensor_osd_gpu", false),
+        show_mem: get_bool("sensor_osd_mem", true),
+        show_batt: get_bool("sensor_osd_batt", false),
+        show_net: get_bool("sensor_osd_net", false),
+    }
+}
+
+/// Iconized sensor OSD pill descriptor (no text labels like "CPU"/"温度").
+#[derive(Clone, Debug)]
+pub struct SensorOsdPill {
+    pub kind: &'static str, // "cpu" | "temp" | "power" | "gpu" | "mem" | "batt" | "net"
+    pub value: String,
+    pub severity: u8,       // 0 = normal, 1 = warn (amber), 2 = high (red)
+    pub batt_pct: Option<u8>,
+}
+
+/// Format live sensor OSD pills from the latest `MonState` snapshot.
+pub fn format_sensor_osd_items(mon: &crate::monitor::MonState) -> Vec<SensorOsdPill> {
+    let cfg = sensor_osd_config();
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let mem_th = crate::settings::get_u64("mem_threshold", 92) as f32;
+    let mut out = Vec::new();
+    if cfg.show_cpu_load {
+        let v = mon
+            .cpu
+            .last()
+            .copied()
+            .filter(|x| x.is_finite())
+            .map(|x| format!("{x:.0}%"))
+            .unwrap_or_else(|| "—".into());
+        out.push(SensorOsdPill { kind: "cpu", value: v, severity: 0, batt_pct: None });
+    }
+    if cfg.show_cpu_temp {
+        let (v, sev) = if mon.temp_c.is_finite() {
+            let s = if mon.temp_c >= 90.0 { 2 } else if mon.temp_c >= 80.0 { 1 } else { 0 };
+            (format!("{:.0}°C", mon.temp_c), s)
+        } else {
+            ("—".into(), 0)
+        };
+        out.push(SensorOsdPill { kind: "temp", value: v, severity: sev, batt_pct: None });
+    }
+    if cfg.show_cpu_power {
+        let v = if mon.cpu_power_w.is_finite() {
+            format!("{:.1}W", mon.cpu_power_w)
+        } else {
+            "—".into()
+        };
+        out.push(SensorOsdPill { kind: "power", value: v, severity: 0, batt_pct: None });
+    }
+    if cfg.show_gpu {
+        let v = mon
+            .gpu
+            .last()
+            .copied()
+            .filter(|x| x.is_finite())
+            .map(|x| format!("{x:.0}%"))
+            .unwrap_or_else(|| "—".into());
+        out.push(SensorOsdPill { kind: "gpu", value: v, severity: 0, batt_pct: None });
+    }
+    if cfg.show_mem {
+        let cur = mon.mem.last().copied().filter(|x| x.is_finite());
+        let (v, sev) = match cur {
+            Some(x) => (format!("{x:.0}%"), if x >= mem_th { 1 } else { 0 }),
+            None => ("—".into(), 0),
+        };
+        out.push(SensorOsdPill { kind: "mem", value: v, severity: sev, batt_pct: None });
+    }
+    if cfg.show_batt {
+        let pct = mon.batt_hist.last().copied().filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 100.0) as u8);
+        let v = mon
+            .batt
+            .watts()
+            .map(|w| format!("{w:+.1}W"))
+            .or_else(|| pct.map(|p| format!("{p}%")))
+            .unwrap_or_else(|| "—".into());
+        let sev = pct.map(|p| if p <= 15 { 2 } else if p <= 25 { 1 } else { 0 }).unwrap_or(0);
+        out.push(SensorOsdPill { kind: "batt", value: v, severity: sev, batt_pct: pct });
+    }
+    if cfg.show_net {
+        let v = mon
+            .net
+            .last()
+            .copied()
+            .filter(|x| x.is_finite())
+            .map(|bps| format!("{:.1}MB/s", bps / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "—".into());
+        out.push(SensorOsdPill { kind: "net", value: v, severity: 0, batt_pct: None });
+    }
+    out
 }

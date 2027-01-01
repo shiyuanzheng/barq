@@ -60,19 +60,37 @@ pub fn spawn(snap: Arc<Mutex<Snapshot>>, slow: Arc<Mutex<Slow>>, drv: Option<ene
                 drop(g);
                 continue;
             }
-            monitor::sample();
             let fresh = !was_visible;
             was_visible = true;
+            let t_sample = Instant::now();
+            monitor::sample();
+            let sample_ts = super::charts::monotonic_ms();
+            super::charts::accept_sample(sample_ts, interval);
             let (sc, sm) = crate::selfstat::sample();
             let note = if interval <= 0.0 { 2 } else { 0 };
             monitor::publish_meta(sc, sm, interval, note);
             if fresh || tick % 2 == 0 {
                 collect_into(&snap, &mut drv, fresh, tick);
             } else {
-                snap.lock().unwrap_or_else(|e| e.into_inner()).mon = monitor::snapshot();
+                let mut g = snap.lock().unwrap_or_else(|e| e.into_inner());
+                g.mon = monitor::snapshot();
+                g.is_stale = false;
+                g.updated_at = now_epoch_secs();
             }
+            if tick == 0 || tick % 3 == 0 {
+                let clone = snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                save_cached_snapshot(&clone);
+            }
+            if tick == 0 {
+                super::log(&format!("first live sample completed in {} ms", t_sample.elapsed().as_millis()));
+            }
+            mark_sample();
+            SNAP_REV.fetch_add(1, Ordering::Relaxed);
             if tick % 2 == 0 {
-                let drawer_mem = slow.lock().unwrap_or_else(|e| e.into_inner()).drawer == Some("mem");
+                let drawer_mem = {
+                    let g = slow.lock().unwrap_or_else(|e| e.into_inner());
+                    g.drawer == Some("mem") || g.detail_device.as_deref() == Some("mem")
+                };
                 let mem_pct = snap.lock().unwrap_or_else(|e| e.into_inner()).mon.mem.last().copied().unwrap_or(f32::NAN);
                 let mem_th = settings::get_u64("mem_threshold", 92) as f32;
                 if drawer_mem || (mem_pct.is_finite() && mem_pct >= mem_th - 2.0) {
@@ -94,9 +112,40 @@ pub fn spawn(snap: Arc<Mutex<Snapshot>>, slow: Arc<Mutex<Slow>>, drv: Option<ene
             super::overview::record_pl1(prev_mode, monitor::pl1_watts());
             tray::wake_ui();
             tick += 1;
-            std::thread::sleep(Duration::from_secs_f32(interval));
+            let target = Duration::from_secs_f32(interval);
+            let spent = t_sample.elapsed();
+            if spent < target {
+                if wait_power_event((target - spent).as_millis().min(u32::MAX as u128) as u32) {
+                    // Instant AC/charging broadcast arrived: force immediate full collect on next iteration.
+                    was_visible = false;
+                }
+            }
         }
     });
+}
+
+fn wait_power_event(timeout_ms: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(sa: *mut std::ffi::c_void, manual: i32, initial: i32, name: *const u16) -> crate::ffi::HANDLE;
+        fn WaitForSingleObject(h: crate::ffi::HANDLE, ms: u32) -> u32;
+    }
+    const WAIT_OBJECT_0: u32 = 0;
+    static EV: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let h = *EV.get_or_init(|| unsafe {
+        let h = CreateEventW(
+            std::ptr::null_mut(),
+            0, // auto-reset
+            0,
+            crate::ffi::wide("Local\\BarqPowerChanged").as_ptr(),
+        );
+        h as isize
+    }) as crate::ffi::HANDLE;
+    if h.is_null() {
+        std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+        return false;
+    }
+    unsafe { WaitForSingleObject(h, timeout_ms) == WAIT_OBJECT_0 }
 }
 
 fn collect_into(snap: &Arc<Mutex<Snapshot>>, drv: &mut Option<DrvHandle>, fresh: bool, tick: u64) {

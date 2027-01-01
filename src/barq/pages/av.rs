@@ -1,18 +1,60 @@
-//! A/V page: Dolby concentric rings + real ProfileList pills + switch,
-//! super-resolution guidance row, speaker denoise switch.
+﻿//! A/V page: cohesive single-panel Dolby Audio card (header with status,
+//! Dolby Access trigger, and power switch + 5-column horizontal mode strip)
+//! followed by display & speaker rows. Zero nested card borders.
 use crate::barq::actions;
 use crate::barq::overview::profile_cn;
 use crate::barq::state::*;
-use crate::barq::theme::tok;
+use crate::barq::theme::{fs, lh, radius, space, tok};
 use crate::barq::widgets::*;
 use crate::barq::BarqApp;
 use crate::media;
-use gpui_kit::{
-    Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px,
-};
-use gpui_kit::component::{Icon, switch::Switch};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use std::sync::{Arc, Mutex};
+
+fn profile_desc(p: &str) -> &'static str {
+    match p {
+        "movie" => "为电影优化声场与对白清晰度，低频更饱满。",
+        "music" => "保留录音动态与乐器分离度，声场更开阔。",
+        "game" => "强化脚步与方向定位，爆炸低频更克制。",
+        "voice" => "突出人声频段，会议与播客更清晰。",
+        "personalize" | "custom" => "使用你在 Dolby Access 中的自定义配置 · 具体均衡器与细节请点击右侧「Dolby Access」调整。",
+        "dynamic" => "按内容自动切换合适的声场。",
+
+        _ => "杜比音效处理当前不可用。",
+    }
+}
+
+fn profile_icon(profile: &str) -> (IconName, &'static str) {
+    match profile {
+        "dynamic" => (IconName::Activity, "activity"),
+        "game" => (IconName::Gamepad2, "gamepad"),
+        "movie" => (IconName::Clapperboard, "clapperboard"),
+        "music" => (IconName::Music, "music"),
+        "voice" => (IconName::Mic, "mic"),
+        "personalize" | "custom" => (IconName::SlidersHorizontal, "sliders"),
+        _ => (IconName::Volume2, "volume"),
+    }
+}
+
+fn backend_profile(profile: &'static str, available: &[String]) -> Option<&'static str> {
+    if profile == "personalize" {
+        if available.iter().any(|p| p == "personalize") {
+            Some("personalize")
+        } else if available.iter().any(|p| p == "custom") {
+            Some("custom")
+        } else {
+            None
+        }
+    } else if available.iter().any(|p| p == profile) {
+        Some(profile)
+    } else {
+        None
+    }
+}
+
+const DISPLAY_PROFILES: [&str; 6] = ["dynamic", "game", "movie", "music", "voice", "personalize"];
 
 pub fn page(
     snap: &Snapshot,
@@ -20,135 +62,190 @@ pub fn page(
     slow: &Arc<Mutex<Slow>>,
     cx: &mut Context<BarqApp>,
 ) -> impl IntoElement {
-    let busy = is_busy(slow);
     let dolby_avail = snap.dolby_avail;
-    let dolby_on = snap.dolby_on;
-    let denoise_on = snap.denoise_on;
+    let dolby_on = effective_bool(slow, "dolby", snap.dolby_on);
+    let dolby_pending = is_pending(slow, "dolby");
+    let eff_profile = effective_str(slow, "dolby_profile", &snap.dolby_profile);
+    let profile_pending = is_pending(slow, "dolby_profile");
+    let denoise_on = effective_bool(slow, "denoise", snap.denoise_on);
+    let _denoise_pending = is_pending(slow, "denoise");
+    let mic_muted = snap.mic_muted.map(|v| effective_bool(slow, "mic_muted", v));
+    let _mic_pending = is_pending(slow, "mic_muted");
     let snap_dolby = snap_arc.clone();
     let slow_dolby = slow.clone();
     let snap_dn = snap_arc.clone();
     let slow_dn = slow.clone();
+    let snap_mic = snap_arc.clone();
+    let slow_mic = slow.clone();
 
-    // Canonical order first, real ProfileList only.
-    let order = ["movie", "music", "game", "voice", "personalize"];
-    let mut shown: Vec<String> = order
-        .iter()
-        .filter(|k| snap.dolby_profiles.iter().any(|p| p == *k))
-        .map(|k| (*k).to_string())
-        .collect();
-    for p in &snap.dolby_profiles {
-        if !shown.contains(p) && shown.len() < 6 {
-            shown.push(p.clone());
-        }
-    }
+    let desc_line = if !dolby_avail {
+        "本机未检测到 Dolby DAX 组件".to_string()
+    } else if dolby_on {
+        profile_desc(&eff_profile).to_string()
+    } else {
+        "杜比音效已关闭，开启后可选择声音模式".to_string()
+    };
 
     div()
         .flex()
         .flex_col()
-        .gap(px(12.))
+        .gap(px(space::SM))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .pb(px(space::XS))
+                .child(page_title("音视频", "")),
+        )
+        // Cohesive single-panel Dolby Audio control: header + 5-mode strip.
         .child(
             panel()
-                .p(px(20.))
-                .gap(px(16.))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
                 .child(
                     div()
+                        .px(px(space::LG))
+                        .py(px(space::MD))
                         .flex()
                         .items_center()
-                        .child(page_title(
-                            "杜比音效",
-                            if dolby_avail { "多种模式，提升听觉体验" } else { "本机未检测到 Dolby DAX 组件" },
-                        ))
-                        .child(div().flex_1())
+                        .gap(px(space::MD))
                         .child(
-                            div().when(!dolby_avail || busy, |d| d.opacity(0.45)).child(
-                                Switch::new("av-dolby-sw")
-                                    .checked(dolby_on)
-                                    .color(tok::accent_fill())
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        if dolby_avail && !is_busy(&slow_dolby) {
-                                            let cur = snap_dolby.lock().unwrap_or_else(|e| e.into_inner()).dolby_on;
-                                            actions::set_dolby(!cur, &snap_dolby, &slow_dolby);
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(24.))
-                        // Concentric acoustic rings Dolby panel
+                            div()
+                                .size(px(36.))
+                                .flex_shrink_0()
+                                .rounded(px(radius::MD))
+                                .bg(if dolby_avail && dolby_on { tok::wash_selected() } else { tok::inset() })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(profile_icon(&eff_profile).0)
+                                        .size(px(18.))
+                                        .text_color(if dolby_avail && dolby_on { tok::accent() } else { tok::muted() }),
+                                ),
+                        )
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(220.))
-                                .child(dolby_status_panel(dolby_avail, dolby_on, &snap.dolby_profile)),
-                        )
-                        // Profile pills
-                        .child(
-                            div()
-                                .w(px(220.))
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(8.))
-                                .when(dolby_avail, |d| {
-                                    d.children(shown.iter().map(|k| {
-                                        let key = k.clone();
-                                        let sn = snap_arc.clone();
-                                        let sl = slow.clone();
-                                        let selected = snap.dolby_profile == *k;
-                                        let enabled = dolby_on && !busy;
-                                        pill(
-                                            format!("av-prof-{k}"),
-                                            profile_cn(k),
-                                            selected,
-                                            enabled,
-                                            cx.listener(move |_, _, _, cx| {
-                                                if !is_busy(&sl) && sn.lock().unwrap_or_else(|e| e.into_inner()).dolby_on {
-                                                    actions::set_dolby_profile(key.clone(), &sn, &sl);
-                                                    cx.notify();
-                                                }
-                                            }),
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(space::SM))
+                                        .child(
+                                            div()
+                                                .text_size(px(fs::SECTION))
+                                                .line_height(px(lh::SECTION))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(tok::text())
+                                                .child("杜比音效"),
                                         )
-                                    }))
+                                        .child(
+                                            div()
+                                                .text_size(px(fs::SUB))
+                                                .line_height(px(lh::SUB))
+                                                .text_color(if dolby_avail && dolby_on { tok::accent() } else { tok::faint() })
+                                                .child(if !dolby_avail {
+                                                    "未检测到组件".to_string()
+                                                } else if dolby_on {
+                                                    format!("{} · 已启用", profile_cn(&eff_profile))
+                                                } else {
+                                                    "已关闭".to_string()
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(fs::SUB))
+                                        .line_height(px(lh::SUB))
+                                        .text_color(tok::muted())
+                                        .truncate()
+                                        .child(desc_line),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::MD))
+                                .flex_shrink_0()
+                                .when(dolby_avail, |d| {
+                                    d.child(ghost_btn(
+                                        "av-open-dolby",
+                                        "Dolby Access",
+                                        |_, _, _| {
+                                            media::open_dolby_access();
+                                        },
+                                    ))
                                 })
-                                .when(!dolby_avail, |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(tok::faint())
-                                            .child("安装 Dolby DAX 组件后可用"),
-                                    )
-                                }),
+                                .child(barq_switch(
+                                    "av-dolby-sw",
+                                    dolby_on,
+                                    !dolby_avail || dolby_pending,
+                                    tok::accent_fill(),
+                                    cx.listener(move |_, _, _, cx| {
+                                        if dolby_avail && !is_pending(&slow_dolby, "dolby") {
+                                            let cur = effective_bool(
+                                                &slow_dolby,
+                                                "dolby",
+                                                snap_dolby.lock().unwrap_or_else(|e| e.into_inner()).dolby_on,
+                                            );
+                                            actions::set_dolby(!cur, &snap_dolby, &slow_dolby);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )),
                         ),
                 )
-                .when(dolby_avail, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(btn(
-                                "av-open-dolby",
-                                "打开 Dolby Access（个性化调音）",
-                                false,
-                                true,
-                                |_, _, _| {
-                                    media::open_dolby_access();
-                                },
-                            ))
-                            .child(help_icon("开关或切换模式会重启 Dolby 服务，声音中断约 2–4 秒。")),
-                    )
-                }),
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(tok::border())
+                        .p(px(space::MD))
+                        .grid()
+                        .grid_cols(6)
+                        .gap(px(space::SM))
+                        .children(DISPLAY_PROFILES.iter().map(|&profile| {
+                            let backend = backend_profile(profile, &snap.dolby_profiles);
+                            let supported = backend.is_some();
+                            let selected = eff_profile == profile || (profile == "personalize" && eff_profile == "custom");
+                            let enabled = dolby_avail && supported && dolby_on && !profile_pending && !dolby_pending;
+                            let hint = if dolby_avail && !supported { Some("未提供") } else { None };
+                            let key = backend.unwrap_or(profile).to_string();
+                            let sn = snap_arc.clone();
+                            let sl = slow.clone();
+                            av_profile_tile(
+                                format!("av-prof-{profile}"),
+                                profile_cn(profile),
+                                profile_icon(profile).0,
+                                selected,
+                                enabled,
+                                hint,
+                                cx.listener(move |_, _, _, cx| {
+                                    if enabled
+                                        && !is_pending(&sl, "dolby_profile")
+                                        && !is_pending(&sl, "dolby")
+                                        && sn.lock().unwrap_or_else(|e| e.into_inner()).dolby_on
+                                    {
+                                        actions::set_dolby_profile(key.clone(), &sn, &sl);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                        })),
+                ),
         )
+        .child(sect("显示与扬声器", "", ""))
         .child(
             rows()
-                .child(row(
-                    false,
+                .child(row_desc(
                     "超级分辨率",
-                    Some("由 Intel 显卡驱动提供（Video Super Resolution），无公开开关接口；在 Intel 控制中心「视频」页开启。"),
+                    Some("由 Intel 显卡控制中心管理（视频页开启）"),
                     if snap.vsr_avail {
                         btn(
                             "av-open-intel",
@@ -164,105 +261,164 @@ pub fn page(
                         row_val("本机不支持").into_any_element()
                     },
                 ))
-                .child(row(
-                    true,
+                .child(row_desc(
                     "扬声器降噪",
-                    Some("关闭系统音频增强，纯净人声播放，适合线上会议；切换会重启音频服务，声音中断约 1 秒。"),
-                    div().when(busy, |d| d.opacity(0.45)).child(
-                        Switch::new("av-denoise-sw")
-                            .checked(denoise_on)
-                            .color(tok::accent_fill())
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                if !is_busy(&slow_dn) {
-                                    let cur = snap_dn.lock().unwrap_or_else(|e| e.into_inner()).denoise_on;
-                                    actions::set_denoise(!cur, &snap_dn, &slow_dn);
-                                    cx.notify();
-                                }
-                            })),
+                    Some("关闭系统音频增强 · 切换会重启音频服务约 1 秒"),
+                    barq_switch(
+                        "av-denoise-sw",
+                        denoise_on,
+                        false,
+                        tok::accent_fill(),
+                        cx.listener(move |_, _, _, cx| {
+                            if !is_pending(&slow_dn, "denoise") {
+                                let cur = effective_bool(
+                                    &slow_dn,
+                                    "denoise",
+                                    snap_dn.lock().unwrap_or_else(|e| e.into_inner()).denoise_on,
+                                );
+                                actions::set_denoise(!cur, &snap_dn, &slow_dn);
+                                cx.notify();
+                            }
+                        }),
                     ),
+                ))
+                .child(row_desc(
+                    "系统麦克风",
+                    Some("同步系统默认麦克风（Core Audio），与键盘静音键联动并触发 OSD"),
+                    match mic_muted {
+                        Some(muted) => div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .child(status_dot(if muted { tok::amber() } else { tok::green() }))
+                            .child(row_val(if muted { "已静音" } else { "已开启" }))
+                            .child(barq_switch(
+                                "av-mic-mute-sw",
+                                !muted,
+                                false,
+                                tok::accent_fill(),
+                                cx.listener(move |_, _, _, cx| {
+                                    if !is_pending(&slow_mic, "mic_muted") {
+                                        let cur = effective_bool(
+                                            &slow_mic,
+                                            "mic_muted",
+                                            snap_mic
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .mic_muted
+                                                .unwrap_or(false),
+                                        );
+                                        actions::set_mic_muted(!cur, &snap_mic, &slow_mic);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .into_any_element(),
+                        None => row_val("未检测到默认麦克风").into_any_element(),
+                    },
                 )),
         )
 }
 
-fn dolby_status_panel(avail: bool, on: bool, profile: &str) -> impl IntoElement {
-    let active = avail && on;
-    let status_txt = if !avail {
-        "未检测到组件"
-    } else if on {
-        "已启用"
-    } else {
-        "已关闭"
-    };
-    let title_txt = if avail {
-        profile_cn(profile)
-    } else {
-        "不可用"
-    };
-    div()
-        .w_full()
-        .bg(tok::inset())
-        .border_1()
-        .border_color(tok::border())
-        .rounded(px(12.))
-        .p(px(20.))
+/// Compact horizontal tile for each canonical Dolby mode.
+/// Single-layer selection aligned with segmented/chip language: low-opacity accent wash + accent ink.
+fn av_profile_tile(
+    id: String,
+    label: &'static str,
+    icon: IconName,
+    selected: bool,
+    enabled: bool,
+    hint: Option<&'static str>,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    let active = selected && enabled;
+    let tile = div()
+        .id(id)
+        .relative()
+        .overflow_hidden()
+        .min_w_0()
+        .h(px(64.))
+        .px(px(space::SM))
+        .rounded(px(radius::SM))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(12.))
-        // Three restrained concentric acoustic rings
+        .gap(px(space::XS))
+        .bg(if active {
+            tok::wash_selected()
+        } else if enabled {
+            tok::inset()
+        } else {
+            tok::disabled_fill()
+        })
+        .when(active, |d| d.shadow_xs())
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(if active { tok::accent().alpha(0.20) } else { tok::wash_hover() }))
+                .active(|s| s.bg(tok::wash_pressed()))
+        })
+        .focus_visible(|s| s.border_1().border_color(tok::focus_ring()))
         .child(
-            div()
-                .size(px(144.))
-                .rounded_full()
-                .bg(if active { tok::accent().alpha(0.06) } else { tok::panel().alpha(0.5) })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .size(px(104.))
-                        .rounded_full()
-                        .bg(if active { tok::accent().alpha(0.12) } else { tok::panel2().alpha(0.5) })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .size(px(64.))
-                                .rounded_full()
-                                .bg(if active { tok::accent_dim() } else { tok::panel2() })
-                                .border_1()
-                                .border_color(if active { tok::accent() } else { tok::border() })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Volume2)
-                                        .size(px(24.))
-                                        .text_color(if active { tok::accent() } else { tok::muted() }),
-                                ),
-                        ),
-                ),
+            Icon::new(icon)
+                .size(px(18.))
+                .text_color(if active {
+                    tok::accent()
+                } else if enabled {
+                    tok::muted()
+                } else {
+                    tok::disabled_text()
+                }),
         )
         .child(
             div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tok::text())
-                        .child(title_txt),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(if active { tok::accent() } else { tok::muted() })
-                        .child(status_txt),
-                ),
+                .text_size(px(fs::BODY))
+                .line_height(px(lh::BODY))
+                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .text_color(if active {
+                    tok::accent()
+                } else if enabled {
+                    tok::text()
+                } else {
+                    tok::disabled_text()
+                })
+                .truncate()
+                .child(label),
         )
+        .when_some(hint, |d, text| {
+            d.child(
+                div()
+                    .text_size(px(fs::META))
+                    .line_height(px(12.))
+                    .text_color(if active { tok::accent().alpha(0.8) } else { tok::faint() })
+                    .child(text),
+            )
+        });
+    if enabled { tile.on_click(on_click).into_any_element() } else { tile.into_any_element() }
+}
+
+
+#[cfg(test)]
+mod dolby_icon_tests {
+    use super::{backend_profile, profile_icon};
+
+    #[test]
+    fn five_canonical_profiles_have_distinct_icons() {
+        let profiles = ["movie", "music", "game", "voice", "personalize"];
+        let names: Vec<_> = profiles.iter().map(|p| profile_icon(p).1).collect();
+        for i in 0..names.len() {
+            for j in (i + 1)..names.len() {
+                assert_ne!(names[i], names[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_voice_stays_visible_but_disabled() {
+        let profiles = ["movie", "music", "game", "personalize"].map(str::to_string);
+        assert_eq!(backend_profile("voice", &profiles), None);
+        assert_eq!(backend_profile("personalize", &profiles), Some("personalize"));
+        let custom = ["custom".to_string()];
+        assert_eq!(backend_profile("personalize", &custom), Some("custom"));
+    }
 }

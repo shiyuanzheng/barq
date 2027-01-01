@@ -1,100 +1,406 @@
-//! Cleanup page: category share bars + total, scan → check → recycle.
-//! Delete button disabled until something is checked; everything goes to the
-//! Recycle Bin (recoverable).
+//! Cleanup page: disk usage strip + 3 sub-tabs (Regular / WeChat · QQ / Large Files).
+//! All deletions go strictly to the Recycle Bin (`SHFileOperationW` + `FOF_ALLOWUNDO`).
+#[path = "cleanup_views.rs"]
+mod views;
+
 use crate::barq::state::*;
-use crate::barq::theme::{mono_font, tok};
+use crate::barq::theme::{space, tok};
 use crate::barq::widgets::*;
 use crate::barq::BarqApp;
 use crate::clean;
+use crate::clean::large::{LargeSort, LargeType};
+use crate::clean::social::{AgeFilter, SocialKind};
 use crate::events::{self, Level};
+use crate::ffi;
 use crate::tray;
-use gpui_kit::{
-    Context, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px,
-};
-use gpui_kit::component::chart::PieChart;
+use gpui_kit::{Context, Hsla, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub(super) const LIST_LIMIT: usize = 200;
+pub(super) const CUSTOM_SOCIAL_KEY: &str = "clean_custom_social";
+pub(super) const CUSTOM_LARGE_KEY: &str = "clean_custom_large";
+
+pub(super) fn norm_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+pub(super) fn file_name_of(p: &Path) -> String {
+    p.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.to_string_lossy().into_owned())
+}
+
+pub(super) fn parent_dir_of(p: &Path) -> String {
+    p.parent()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+pub(super) fn cat_color(i: usize) -> Hsla {
+    match i % 4 {
+        0 => tok::metric_net(),
+        1 => tok::metric_mem(),
+        2 => tok::metric_disk(),
+        _ => tok::metric_cpu(),
+    }
+}
+
+pub(super) fn social_kind_color(k: SocialKind) -> Hsla {
+    match k {
+        SocialKind::Cache => tok::accent(),
+        SocialKind::Image => tok::violet(),
+        SocialKind::Video => tok::amber(),
+        SocialKind::FileRecv => tok::green(),
+    }
+}
+
+pub(super) fn large_type_color(t: LargeType) -> Hsla {
+    match t {
+        LargeType::Video => tok::amber(),
+        LargeType::Archive => tok::violet(),
+        LargeType::ImageIso => tok::accent(),
+        LargeType::Other | LargeType::All => tok::green(),
+    }
+}
+
+pub(super) fn social_filtered_indices(
+    items: &[clean::social::SocialItem],
+    age: AgeFilter,
+    kind: Option<SocialKind>,
+    query: &str,
+    now: u64,
+) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| {
+            if !age.matches(it.modified, now) {
+                return false;
+            }
+            if let Some(k) = kind {
+                if it.kind != k {
+                    return false;
+                }
+            }
+            if !q.is_empty() {
+                let name = file_name_of(&it.path).to_ascii_lowercase();
+                let path = it.path.to_string_lossy().to_ascii_lowercase();
+                if !name.contains(&q) && !path.contains(&q) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub(super) fn large_filtered_indices(
+    items: &[clean::FileEntry],
+    ltype: LargeType,
+    lsort: LargeSort,
+) -> Vec<usize> {
+    let mut idxs: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| ltype.matches(&e.ext))
+        .map(|(i, _)| i)
+        .collect();
+    match lsort {
+        LargeSort::SizeDesc => idxs.sort_by(|&a, &b| {
+            items[b]
+                .bytes
+                .cmp(&items[a].bytes)
+                .then_with(|| items[a].path.cmp(&items[b].path))
+        }),
+        LargeSort::TimeDesc => idxs.sort_by(|&a, &b| {
+            items[b]
+                .modified
+                .cmp(&items[a].modified)
+                .then_with(|| items[b].bytes.cmp(&items[a].bytes))
+        }),
+        LargeSort::PathAsc => idxs.sort_by(|&a, &b| items[a].path.cmp(&items[b].path)),
+    }
+    idxs
+}
+
 pub fn start_scan(slow: &Arc<Mutex<Slow>>) {
-    {
+    let (tab, include_dev, social_roots, large_roots, large_min_bytes, progress) = {
         let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
-        if g.clean_scanning {
+        if g.clean.scanning {
             return;
         }
-        g.clean_scanning = true;
-        g.clean_scan = None;
-        g.clean_selected.clear();
-    }
+        let tab = g.clean.tab;
+        g.clean.scanning = true;
+        g.clean.social_query_active = false;
+        let phase = match tab {
+            CleanTab::Regular => "常规清理",
+            CleanTab::Social => "微信 · QQ",
+            CleanTab::Large => "大文件",
+        };
+        if let Ok(mut p) = g.clean.progress.lock() {
+            *p = clean::ScanProgress {
+                phase,
+                ..Default::default()
+            };
+        }
+        let progress = g.clean.progress.clone();
+        match tab {
+            CleanTab::Regular => {
+                g.clean.regular_scan = None;
+                g.clean.regular_selected.clear();
+                g.clean.regular_expanded.clear();
+            }
+            CleanTab::Social => {
+                g.clean.social_scan = None;
+                g.clean.social_selected.clear();
+            }
+            CleanTab::Large => {
+                g.clean.large_scan = None;
+                g.clean.large_selected.clear();
+            }
+        }
+        let mut lroots: Vec<PathBuf> = g
+            .clean
+            .large_drives
+            .iter()
+            .map(|d| PathBuf::from(format!("{d}:\\")))
+            .collect();
+        lroots.sort();
+        lroots.extend(g.clean.large_custom_dirs.iter().cloned());
+        (
+            tab,
+            g.clean.regular_include_dev,
+            g.clean.social_roots.clone(),
+            lroots,
+            g.clean.large_min_mb.saturating_mul(1024 * 1024),
+            progress,
+        )
+    };
+    clean::reset_scan_cancel();
     events::log(Level::Info, "ui", "cleanup scan started");
+
     let s2 = slow.clone();
     std::thread::spawn(move || {
-        let Some(cats) = clean::scan(1) else {
-            let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
-            g.clean_scanning = false;
-            events::log(Level::Info, "ui", "cleanup scan cancelled");
-            drop(g);
-            tray::wake_ui();
-            return;
-        };
-        let total: u64 = cats.iter().map(|c| c.bytes).sum();
-        let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
-        g.clean_selected = vec![false; cats.len()];
-        g.clean_scan = Some(cats);
-        g.clean_scanning = false;
-        events::log(Level::Ok, "ui", format!("cleanup scan: {} found", clean::fmt_size(total)));
-        drop(g);
+        match tab {
+            CleanTab::Regular => {
+                let res = clean::scan_regular(1, include_dev, progress);
+                let fresh_disks = clean::disks();
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                g.clean.disks = fresh_disks;
+                g.clean.scanning = false;
+                match res {
+                    None => {
+                        events::log(Level::Info, "ui", "cleanup regular scan cancelled");
+                    }
+                    Some(cats) => {
+                        let total: u64 = cats.iter().map(|c| c.bytes).sum();
+                        g.clean.regular_selected.clear();
+                        g.clean.regular_expanded.clear();
+                        g.clean.regular_scan = Some(cats);
+                        events::log(
+                            Level::Ok,
+                            "ui",
+                            format!("cleanup regular scan: {} found", clean::fmt_size(total)),
+                        );
+                    }
+                }
+            }
+            CleanTab::Social => {
+                let res = clean::social::scan(&social_roots, progress);
+                let fresh_disks = clean::disks();
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                g.clean.disks = fresh_disks;
+                g.clean.scanning = false;
+                match res {
+                    None => {
+                        events::log(Level::Info, "ui", "cleanup social scan cancelled");
+                    }
+                    Some(items) => {
+                        let total: u64 = items.iter().map(|i| i.bytes).sum();
+                        let count = items.len();
+                        g.clean.social_selected.clear();
+                        g.clean.social_scan = Some(items);
+                        events::log(
+                            Level::Ok,
+                            "ui",
+                            format!("cleanup social scan: {count} items ({})", clean::fmt_size(total)),
+                        );
+                    }
+                }
+            }
+            CleanTab::Large => {
+                let res = clean::large::scan(&large_roots, large_min_bytes, progress);
+                let fresh_disks = clean::disks();
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                g.clean.disks = fresh_disks;
+                g.clean.scanning = false;
+                match res {
+                    None => {
+                        events::log(Level::Info, "ui", "cleanup large scan cancelled");
+                    }
+                    Some(items) => {
+                        let total: u64 = items.iter().map(|i| i.bytes).sum();
+                        let count = items.len();
+                        g.clean.large_selected.clear();
+                        g.clean.large_scan = Some(items);
+                        events::log(
+                            Level::Ok,
+                            "ui",
+                            format!("cleanup large scan: {count} items ({})", clean::fmt_size(total)),
+                        );
+                    }
+                }
+            }
+        }
         tray::wake_ui();
     });
     tray::wake_ui();
 }
 
-fn start_recycle(slow: &Arc<Mutex<Slow>>) {
-    let (paths, n_cats, bytes) = {
+pub(super) fn start_recycle(slow: &Arc<Mutex<Slow>>) {
+    let (tab, paths, n_label, bytes) = {
         let g = slow.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(cats) = &g.clean_scan else { return };
-        let mut paths = Vec::new();
-        let mut n = 0;
-        let mut bytes = 0u64;
-        for (i, c) in cats.iter().enumerate() {
-            if g.clean_selected.get(i).copied().unwrap_or(false) {
-                paths.extend(c.paths.iter().cloned());
-                n += 1;
-                bytes += c.bytes;
+        let tab = g.clean.tab;
+        match tab {
+            CleanTab::Regular => {
+                let Some(cats) = &g.clean.regular_scan else {
+                    return;
+                };
+                let mut paths = Vec::new();
+                let mut n = 0usize;
+                let mut bytes = 0u64;
+                for c in cats {
+                    if g.clean.regular_selected.contains(c.id) && !c.paths.is_empty() {
+                        paths.extend(c.paths.iter().cloned());
+                        n += 1;
+                        bytes += c.bytes;
+                    }
+                }
+                (tab, paths, format!("{n} 类"), bytes)
+            }
+            CleanTab::Social => {
+                let Some(items) = &g.clean.social_scan else {
+                    return;
+                };
+                let now = clean::now_secs();
+                let idxs = social_filtered_indices(
+                    items,
+                    g.clean.social_age,
+                    g.clean.social_kind,
+                    &g.clean.social_query,
+                    now,
+                );
+                let mut paths = Vec::new();
+                let mut bytes = 0u64;
+                for i in idxs {
+                    let it = &items[i];
+                    if g.clean.social_selected.contains(&it.path) {
+                        paths.push(it.path.clone());
+                        bytes += it.bytes;
+                    }
+                }
+                let n = paths.len();
+                (tab, paths, format!("{n} 项"), bytes)
+            }
+            CleanTab::Large => {
+                let Some(items) = &g.clean.large_scan else {
+                    return;
+                };
+                let idxs =
+                    large_filtered_indices(items, g.clean.large_type, g.clean.large_sort);
+                let mut paths = Vec::new();
+                let mut bytes = 0u64;
+                for i in idxs {
+                    let it = &items[i];
+                    if g.clean.large_selected.contains(&it.path) {
+                        paths.push(it.path.clone());
+                        bytes += it.bytes;
+                    }
+                }
+                let n = paths.len();
+                (tab, paths, format!("{n} 项"), bytes)
             }
         }
-        (paths, n, bytes)
     };
     if paths.is_empty() {
         return;
     }
-    if !claim_busy(slow, "正在删除到回收站…") {
+    {
+        let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
+        g.clean_confirm_delete = false;
+        g.clean_last_result = None;
+    }
+    if !claim_busy(slow, "正在移至回收站…") {
         return;
     }
     let s2 = slow.clone();
     std::thread::spawn(move || {
         let (ok, fail) = clean::recycle(&paths);
+        let fresh_disks = clean::disks();
         let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
         g.busy = None;
         g.busy_at = None;
-        if let Some(cats) = g.clean_scan.as_mut() {
-            for c in cats.iter_mut() {
-                c.paths.retain(|p| p.exists());
-                if c.paths.is_empty() {
-                    c.bytes = 0;
-                    c.count = 0;
+        g.clean_confirm_delete = false;
+        g.clean.disks = fresh_disks;
+        match tab {
+            CleanTab::Regular => {
+                if let Some(cats) = g.clean.regular_scan.as_mut() {
+                    for c in cats.iter_mut() {
+                        let prev_len = c.paths.len();
+                        c.paths.retain(|p| p.exists());
+                        let removed_bytes: u64 = c
+                            .preview
+                            .iter()
+                            .filter(|e| !e.path.exists())
+                            .map(|e| e.bytes)
+                            .sum();
+                        c.preview.retain(|e| e.path.exists());
+                        if c.paths.is_empty() {
+                            c.bytes = 0;
+                            c.count = 0;
+                        } else if c.paths.len() < prev_len {
+                            c.bytes = c.bytes.saturating_sub(removed_bytes);
+                            c.count = c.paths.len() as u64;
+                        }
+                    }
                 }
+                g.clean.regular_selected.clear();
+            }
+            CleanTab::Social => {
+                if let Some(items) = g.clean.social_scan.as_mut() {
+                    items.retain(|it| it.path.exists());
+                }
+                g.clean.social_selected.clear();
+            }
+            CleanTab::Large => {
+                if let Some(items) = g.clean.large_scan.as_mut() {
+                    items.retain(|it| it.path.exists());
+                }
+                g.clean.large_selected.clear();
             }
         }
-        g.clean_selected = vec![false; g.clean_scan.as_ref().map(|c| c.len()).unwrap_or(0)];
         events::log(
             if fail == 0 { Level::Ok } else { Level::Warn },
             "ui",
-            format!("cleanup: {n_cats} categories, {ok} items → recycle bin ({})", clean::fmt_size(bytes)),
+            format!(
+                "cleanup: {n_label}, {ok} ok / {fail} fail → recycle bin ({})",
+                clean::fmt_size(bytes)
+            ),
         );
         let msg = if fail == 0 {
-            format!("已删除 {ok} 项到回收站（约 {}），可恢复", clean::fmt_size(bytes))
+            format!(
+                "已移至回收站 {ok} 项（约 {}），可从回收站恢复",
+                clean::fmt_size(bytes)
+            )
         } else {
-            format!("已删除 {ok} 项，{fail} 项失败（占用中或权限不足）")
+            format!("已移至回收站 {ok} 项，{fail} 项失败（占用中、权限不足或超过回收站上限）")
         };
+        g.clean_last_result = Some(msg.clone());
         toast(&mut g, msg, fail > 0);
         drop(g);
         tray::wake_ui();
@@ -102,85 +408,113 @@ fn start_recycle(slow: &Arc<Mutex<Slow>>) {
     tray::wake_ui();
 }
 
-fn cat_color(i: usize) -> Hsla {
-    match i % 4 {
-        0 => tok::accent(),
-        1 => tok::violet(),
-        2 => tok::amber(),
-        _ => tok::green(),
-    }
+pub(super) fn pick_social_dir(slow: &Arc<Mutex<Slow>>) {
+    let s2 = slow.clone();
+    std::thread::spawn(move || {
+        let Some(dir) = ffi::pick_folder("选择微信或 QQ 数据目录") else {
+            return;
+        };
+        let key = norm_key(&dir);
+        if key.is_empty() {
+            return;
+        }
+        let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+        let exists = g
+            .clean
+            .social_custom_dirs
+            .iter()
+            .any(|p| norm_key(p) == key);
+        if !exists {
+            g.clean.social_custom_dirs.push(dir);
+            clean::save_custom_dirs(CUSTOM_SOCIAL_KEY, &g.clean.social_custom_dirs);
+            g.clean.social_roots =
+                clean::social::discover_roots(&g.clean.social_custom_dirs);
+        }
+        drop(g);
+        tray::wake_ui();
+    });
 }
 
-pub fn page(
-    slow: &Arc<Mutex<Slow>>,
-    cx: &mut Context<BarqApp>,
-) -> impl IntoElement {
-    let (scan, selected, scanning, busy, busy_msg) = {
+pub(super) fn pick_large_dir(slow: &Arc<Mutex<Slow>>) {
+    let s2 = slow.clone();
+    std::thread::spawn(move || {
+        let Some(dir) = ffi::pick_folder("选择要扫描大文件的目录") else {
+            return;
+        };
+        let key = norm_key(&dir);
+        if key.is_empty() {
+            return;
+        }
+        let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+        let exists = g
+            .clean
+            .large_custom_dirs
+            .iter()
+            .any(|p| norm_key(p) == key);
+        if !exists {
+            g.clean.large_custom_dirs.push(dir);
+            clean::save_custom_dirs(CUSTOM_LARGE_KEY, &g.clean.large_custom_dirs);
+        }
+        drop(g);
+        tray::wake_ui();
+    });
+}
+
+pub fn page(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> impl IntoElement {
+    let (tab, scanning, busy) = {
         let g = slow.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            g.clean_scan.clone(),
-            g.clean_selected.clone(),
-            g.clean_scanning,
-            g.busy.is_some(),
-            g.busy.clone().unwrap_or_default(),
-        )
+        (g.clean.tab, g.clean.scanning, g.busy.is_some())
     };
-    let total: u64 = scan
-        .as_ref()
-        .map(|cats| cats.iter().map(|c| c.bytes).sum())
-        .unwrap_or(0);
-    let selected_bytes: u64 = scan
-        .as_ref()
-        .map(|cats| {
-            cats.iter()
-                .enumerate()
-                .filter(|(i, _)| selected.get(*i).copied().unwrap_or(false))
-                .map(|(_, c)| c.bytes)
-                .sum()
-        })
-        .unwrap_or(0);
-    let n_checked = selected.iter().filter(|&&s| s).count();
-    let n_cats = scan.as_ref().map(|c| c.len()).unwrap_or(0);
-    let all_checked = n_cats > 0 && n_checked == n_cats;
-    let del_label = if n_checked > 0 {
-        format!("删除所选 {n_checked} 类到回收站")
-    } else {
-        "删除所选到回收站".to_string()
+    let tab_idx = match tab {
+        CleanTab::Regular => 0,
+        CleanTab::Social => 1,
+        CleanTab::Large => 2,
     };
+    let slow_tab = slow.clone();
     let slow_scan = slow.clone();
     let slow_cancel = slow.clone();
-    let slow_del = slow.clone();
-    let slow_all = slow.clone();
 
-    panel()
+    div()
+        .w_full()
         .min_w_0()
-        .overflow_hidden()
-        .p(px(20.))
-        .gap(px(20.))
+        .flex()
+        .flex_col()
+        .gap(px(space::MD))
+        // Page head outside the panel (top C/D/E disk strip removed per Item #11)
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap(px(8.))
-                .child(page_title_tip(
-                    "清理",
-                    "扫描后勾选，删除到回收站",
-                    Some("不会静默删除；回收站中的文件可恢复。跳过 1 天内与占用中的文件；不触碰个人文档。"),
+                .gap(px(12.))
+                .child(page_title("清理", ""))
+                .child(seg(
+                    "clean-tabs",
+                    &["常规清理", "微信 · QQ", "大文件"],
+                    tab_idx,
+                    cx,
+                    move |ix, _cx| {
+                        let mut g = slow_tab.lock().unwrap_or_else(|e| e.into_inner());
+                        let next = match ix {
+                            1 => CleanTab::Social,
+                            2 => CleanTab::Large,
+                            _ => CleanTab::Regular,
+                        };
+                        g.clean.tab = next;
+                        g.clean_confirm_delete = false;
+                        if next != CleanTab::Social {
+                            g.clean.social_query_active = false;
+                        }
+                    },
+                ))
+                .child(meta_pill(
+                    "clean-safe-pill",
+                    "仅移至回收站",
+                    Some("全程仅移入回收站，可恢复。硬性跳过微信/QQ 聊天记录库、系统关键目录与 .git/node_modules。"),
                 ))
                 .child(div().flex_1())
-                .when(n_cats > 0 && !scanning, |d| {
-                    d.child(ghost_btn(
-                        "clean-select-all",
-                        if all_checked { "取消全选" } else { "全选" },
-                        cx.listener(move |_, _, _, cx| {
-                            let mut g = slow_all.lock().unwrap_or_else(|e| e.into_inner());
-                            for s in g.clean_selected.iter_mut() {
-                                *s = !all_checked;
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                })
                 .when(scanning, |d| {
                     d.child(btn(
                         "clean-cancel-btn",
@@ -189,7 +523,11 @@ pub fn page(
                         true,
                         cx.listener(move |_, _, _, cx| {
                             clean::cancel_scan();
-                            slow_cancel.lock().unwrap_or_else(|e| e.into_inner()).clean_scanning = false;
+                            slow_cancel
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clean
+                                .scanning = false;
                             cx.notify();
                         }),
                     ))
@@ -205,169 +543,20 @@ pub fn page(
                     }),
                 )),
         )
-        // 2-column split: left donut chart, right category checklist
+        // Main Cleanup Panel
         .child(
-            div()
+            panel()
                 .w_full()
                 .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(24.))
-                // Left: Donut ring chart well
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(220.))
-                        .h(px(220.))
-                        .bg(tok::inset())
-                        .border_1()
-                        .border_color(tok::border())
-                        .rounded(px(12.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .relative()
-                        .child(
-                            if total > 0 {
-                                let parts: Vec<(usize, f32)> = scan
-                                    .as_ref()
-                                    .map(|cats| {
-                                        cats.iter()
-                                            .enumerate()
-                                            .filter(|(_, c)| c.bytes > 0)
-                                            .map(|(i, c)| (i, c.bytes as f32))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                div()
-                                    .size(px(180.))
-                                    .child(
-                                        PieChart::new(parts)
-                                            .id("cleanup-donut")
-                                            .value(|p| p.1)
-                                            .color(|p| cat_color(p.0))
-                                            .inner_radius(56.)
-                                            .outer_radius(76.)
-                                            .pad_angle(0.03)
-                                            .interactive(false)
-                                            .appear(false),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .size(px(152.))
-                                    .rounded_full()
-                                    .border(px(20.))
-                                    .border_color(tok::panel2())
-                                    .into_any_element()
-                            },
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .font(mono_font())
-                                        .text_size(px(20.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tok::text())
-                                        .child(if scanning {
-                                            "扫描中".to_string()
-                                        } else if total > 0 {
-                                            clean::fmt_size(total)
-                                        } else {
-                                            "—".to_string()
-                                        }),
-                                )
-                                .child(div().text_size(px(12.)).text_color(tok::muted()).child("可清理")),
-                        ),
-                )
-                // Right: category checklist
-                .child(
-                    div().flex_1().min_w_0().child(match &scan {
-                        None => inset_rows()
-                            .child(row(false, if scanning { "扫描中…" } else { "尚未扫描" }, None, row_val("—")))
-                            .into_any_element(),
-                        Some(cats) => inset_rows()
-                            .children(cats.iter().enumerate().map(|(i, c)| {
-                                let checked = selected.get(i).copied().unwrap_or(false);
-                                let skipped = if c.skipped > 0 {
-                                    format!(" · 跳过 {}", c.skipped)
-                                } else {
-                                    String::new()
-                                };
-                                let slow_row = slow.clone();
-                                let slow_chk = slow.clone();
-                                div()
-                                    .id(SharedString::from(format!("clean-row-{i}")))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .px(px(16.))
-                                    .py(px(12.))
-                                    .when(i > 0, |d| d.border_t_1().border_color(tok::border()))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(tok::panel2()))
-                                    .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(cat_color(i)))
-                                    .child(div().min_w_0().truncate().text_size(px(13.)).text_color(tok::text()).child(c.name))
-                                    .child(div().flex_1())
-                                    .child(row_val(&format!("{}{skipped}", clean::fmt_size(c.bytes))))
-                                    .child(checkbox(
-                                        format!("clean-chk-{i}"),
-                                        checked,
-                                        cx.listener(move |_, _, _, cx| {
-                                            let mut g = slow_chk.lock().unwrap_or_else(|e| e.into_inner());
-                                            if let Some(s) = g.clean_selected.get_mut(i) {
-                                                *s = !*s;
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        let mut g = slow_row.lock().unwrap_or_else(|e| e.into_inner());
-                                        if let Some(s) = g.clean_selected.get_mut(i) {
-                                            *s = !*s;
-                                        }
-                                        cx.notify();
-                                    }))
-                            }))
-                            .into_any_element(),
-                    }),
-                ),
-        )
-        // Action footer
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(btn(
-                    "clean-del-btn",
-                    &del_label,
-                    true,
-                    n_checked > 0 && !busy && !scanning,
-                    cx.listener(move |_, _, _, cx| {
-                        start_recycle(&slow_del);
-                        cx.notify();
-                    }),
-                ))
-                .when(n_checked > 0 && !scanning && !busy, |d| {
-                    d.child(
-                        div()
-                            .font(mono_font())
-                            .text_size(px(12.))
-                            .text_color(tok::accent())
-                            .child(format!("已选 {} / 共 {}", clean::fmt_size(selected_bytes), clean::fmt_size(total))),
-                    )
-                })
-                .when(busy && !busy_msg.is_empty(), |d| {
-                    d.child(div().text_size(px(12.)).text_color(tok::accent()).child(busy_msg))
+                .p(px(space::LG))
+                .gap(px(space::MD))
+                // 3. Prominent Action Bar right above the checklist (shows live selected size + Move to Recycle Bin)
+                .child(views::footer(slow, cx))
+                // 4. Active Sub-tab Body
+                .child(match tab {
+                    CleanTab::Regular => views::regular_tab(slow, cx).into_any_element(),
+                    CleanTab::Social => views::social_tab(slow, cx).into_any_element(),
+                    CleanTab::Large => views::large_tab(slow, cx).into_any_element(),
                 }),
         )
 }

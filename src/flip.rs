@@ -35,11 +35,25 @@ pub fn read() -> Result<bool, String> {
 }
 
 pub fn set(enabled: bool) -> Result<bool, String> {
+    let prev = read().ok();
     let token = enable_priv()?;
     let buf = [if enabled { 1u8 } else { 0u8 }, 0, 0, 0];
     let ok = unsafe { SetFirmwareEnvironmentVariableExW(wide(VAR).as_ptr(), wide(GUID).as_ptr(), buf.as_ptr(), 4, ATTRS) };
     let err = last_err();
     unsafe { CloseHandle(token); }
     if ok == 0 { return Err(format!("写入 UEFI 变量 FBSWIF 失败 err={err}")); }
-    read()
+    let cur = read()?;
+    if cur != enabled {
+        if let Some(p) = prev {
+            if let Ok(rtok) = enable_priv() {
+                let rbuf = [if p { 1u8 } else { 0u8 }, 0, 0, 0];
+                unsafe {
+                    let _ = SetFirmwareEnvironmentVariableExW(wide(VAR).as_ptr(), wide(GUID).as_ptr(), rbuf.as_ptr(), 4, ATTRS);
+                    CloseHandle(rtok);
+                }
+            }
+        }
+        return Err("开盖开机 UEFI 变量写入后回读不一致（已尝试恢复原状态）".into());
+    }
+    Ok(cur)
 }

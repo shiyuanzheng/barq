@@ -65,6 +65,31 @@ pub struct MIB_IPFORWARDROW {
     pub dwMetric5: u32,
 }
 
+#[repr(C)]
+pub struct SYSTEMTIME {
+    pub wYear: u16,
+    pub wMonth: u16,
+    pub wDayOfWeek: u16,
+    pub wDay: u16,
+    pub wHour: u16,
+    pub wMinute: u16,
+    pub wSecond: u16,
+    pub wMilliseconds: u16,
+}
+
+#[repr(C)]
+pub struct TIME_ZONE_INFORMATION {
+    pub Bias: i32,
+    pub StandardName: [u16; 32],
+    pub StandardDate: SYSTEMTIME,
+    pub StandardBias: i32,
+    pub DaylightName: [u16; 32],
+    pub DaylightDate: SYSTEMTIME,
+    pub DaylightBias: i32,
+}
+
+pub const DRIVE_FIXED: u32 = 3;
+
 #[link(name = "kernel32")]
 extern "system" {
     pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disp: u32, flags: u32, template: HANDLE) -> HANDLE;
@@ -75,6 +100,10 @@ extern "system" {
     pub fn SetFirmwareEnvironmentVariableExW(name: *const u16, guid: *const u16, buf: *const u8, size: u32, attrs: u32) -> i32;
     pub fn GetTickCount64() -> u64;
     pub fn GetLastError() -> u32;
+    pub fn GetLogicalDrives() -> u32;
+    pub fn GetDriveTypeW(root: *const u16) -> u32;
+    pub fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    pub fn GetTimeZoneInformation(tzi: *mut TIME_ZONE_INFORMATION) -> u32;
 }
 
 #[link(name = "iphlpapi")]
@@ -128,4 +157,77 @@ pub fn open_in_explorer(path: &std::path::Path) {
         .arg(path)
         .creation_flags(0x0800_0000)
         .spawn();
+}
+
+/// Reveal and select a file or folder in Explorer.
+/// Falls back to opening the parent directory if `path` no longer exists.
+#[allow(dead_code)]
+pub fn reveal_in_explorer(path: &std::path::Path) {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            if parent.exists() {
+                open_in_explorer(parent);
+            }
+        }
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('"', "");
+    let _ = std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{s}\""))
+        .creation_flags(0x0800_0000)
+        .spawn();
+}
+
+/// Show a native Windows folder picker dialog via hidden STA PowerShell.
+#[allow(dead_code)]
+pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;\
+Add-Type -AssemblyName System.Windows.Forms;\
+$d=New-Object System.Windows.Forms.FolderBrowserDialog;\
+$d.Description=$env:BARQ_PICK_TITLE;\
+$d.ShowNewFolderButton=$false;\
+if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Write($d.SelectedPath)}";
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .env("BARQ_PICK_TITLE", title)
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(s))
+    }
+}
+
+/// Enumerate local fixed drives returning `(letter, root, total_bytes, free_bytes)`.
+pub fn fixed_drives() -> Vec<(char, std::path::PathBuf, u64, u64)> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0u32..26 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root_str = format!("{letter}:\\");
+        let w = wide(&root_str);
+        if unsafe { GetDriveTypeW(w.as_ptr()) } != DRIVE_FIXED {
+            continue;
+        }
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok != 0 && total > 0 {
+            out.push((letter, std::path::PathBuf::from(root_str), total, free));
+        }
+    }
+    out
 }

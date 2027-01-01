@@ -48,17 +48,58 @@ pub fn set_mode(mode: &str, energy: Option<&crate::energy::Energy>) -> Result<()
         "performance" | "geek" => &[0x86, 0x94],
         _ => return Err(format!("未知性能模式: {mode}")),
     };
+    let prev = read_mode();
     if mode != "geek" {
-        if let Some(e) = energy { let _ = e.set_geek_overlay(false); }
+        if let Some(e) = energy {
+            if prev == "geek" {
+                e.set_geek_overlay(false)?;
+            } else {
+                let _ = e.set_geek_overlay(false);
+            }
+        } else if prev == "geek" {
+            return Err("无法关闭极速散热叠加：EnergyDrv 驱动不可用（需管理员权限）".into());
+        }
     }
-    for c in codes { send_control(*c)?; }
+    for c in codes {
+        send_control(*c)?;
+    }
     if mode == "geek" {
-        // wait for performance base then enable full-speed overlay
+        let e = energy.ok_or_else(|| {
+            "无法开启极速模式：EnergyDrv 驱动不可用（需管理员权限且已安装联想电源驱动）".to_string()
+        })?;
+        // Wait for LITSSVC to settle on performance base before enabling full-speed overlay.
+        let mut base_ready = false;
         for _ in 0..50 {
-            if matches!(read_mode(), "performance" | "geek") { break; }
+            if matches!(read_mode(), "performance" | "geek") {
+                base_ready = true;
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        if let Some(e) = energy { e.set_geek_overlay(true)?; }
+        if !base_ready {
+            return Err(format!("切入野兽基线超时（当前状态：{}），未触发极速叠加", read_mode()));
+        }
+        e.set_geek_overlay(true)?;
+        // Verify read-back: wait up to 2s for LITSSVC/firmware to reflect geek (CurrentSetting=4).
+        for _ in 0..20 {
+            if read_mode() == "geek" {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // Roll back full-speed overlay if firmware/LITSSVC did not confirm geek.
+        let _ = e.set_geek_overlay(false);
+        return Err(format!(
+            "已下发极速叠加指令，但回读状态仍为「{}」（已回滚；请确认已接通电源适配器）",
+            read_mode()
+        ));
+    }
+    // Verify non-geek target mode read-back (up to 2s).
+    for _ in 0..20 {
+        if read_mode() == mode {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     Ok(())
 }

@@ -66,11 +66,9 @@ fn is_intranet_ipv4(ip: &str) -> bool {
         || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT (Tailscale)
 }
 
-/// In-process ICMP echo (IcmpSendEcho) — replaces the ping.exe subprocess the
-/// monitor spawned every 30s (perf #8-3). `host` must be dotted IPv4, which is
-/// what every caller passes (gateway / probe IPs).
-pub fn ping(host: &str) -> bool {
-    let Some(addr) = ipv4_to_u32(host) else { return false };
+/// In-process ICMP echo returning RTT in milliseconds (IcmpSendEcho).
+pub fn ping_rtt(host: &str) -> Option<u32> {
+    let addr = ipv4_to_u32(host)?;
     const PAYLOAD: u16 = 8;
     let payload = [0u8; PAYLOAD as usize];
     // u64-typed buffer keeps the ICMP_ECHO_REPLY cast aligned
@@ -78,7 +76,7 @@ pub fn ping(host: &str) -> bool {
     let mut buf = vec![0u64; (bytes + 7) / 8];
     unsafe {
         let h = IcmpCreateFile();
-        if h == INVALID_HANDLE_VALUE || h.is_null() { return false; }
+        if h == INVALID_HANDLE_VALUE || h.is_null() { return None; }
         let n = IcmpSendEcho(
             h, addr,
             payload.as_ptr() as *const c_void, PAYLOAD,
@@ -86,10 +84,130 @@ pub fn ping(host: &str) -> bool {
             buf.as_mut_ptr() as *mut c_void, (buf.len() * 8) as u32,
             1500,
         );
-        let ok = n > 0 && (*(buf.as_ptr() as *const ICMP_ECHO_REPLY)).Status == 0;
+        let rtt = if n > 0 {
+            let rep = &*(buf.as_ptr() as *const ICMP_ECHO_REPLY);
+            if rep.Status == 0 { Some(rep.RoundTripTime) } else { None }
+        } else {
+            None
+        };
         IcmpCloseHandle(h);
-        ok
+        rtt
     }
+}
+
+/// In-process ICMP echo (IcmpSendEcho) — replaces the ping.exe subprocess the
+/// monitor spawned every 30s (perf #8-3). `host` must be dotted IPv4, which is
+/// what every caller passes (gateway / probe IPs).
+pub fn ping(host: &str) -> bool {
+    ping_rtt(host).is_some()
+}
+
+/// Live network topology snapshot for the Network page hero.
+#[derive(Clone, Debug, Default)]
+pub struct NetTopoInfo {
+    pub ssid: Option<String>,
+    pub signal_pct: Option<u8>,
+    pub is_wifi: bool,
+    pub gw_ip: Option<String>,
+    pub gw_ms: Option<u32>,
+    pub ext_ms: Option<u32>,
+    pub gw_ok: bool,
+    pub ext_ok: bool,
+    pub probed: bool,
+}
+
+fn parse_wlan_info() -> (Option<String>, Option<u8>) {
+    let Ok(out) = cmd("netsh", &["wlan", "show", "interfaces"]) else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut ssid: Option<String> = None;
+    let mut sig: Option<u8> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if ssid.is_none()
+                && key.eq_ignore_ascii_case("SSID")
+                && !val.is_empty()
+            {
+                ssid = Some(val.to_string());
+            } else if sig.is_none()
+                && (key.eq_ignore_ascii_case("Signal") || key.contains("信号"))
+            {
+                if let Some(num) = val.trim_end_matches('%').trim().parse::<u8>().ok() {
+                    sig = Some(num.min(100));
+                }
+            }
+        }
+    }
+    (ssid, sig)
+}
+
+fn probe_topo_now() -> NetTopoInfo {
+    let (ssid, signal_pct) = parse_wlan_info();
+    let is_wifi = ssid.is_some();
+    let gw_ip = gateway();
+    let gw_ms = gw_ip.as_deref().and_then(ping_rtt);
+    let gw_ok = gw_ms.is_some();
+    let ext_ms = PUBLIC_PROBES.iter().find_map(|ip| ping_rtt(ip));
+    let ext_ok = ext_ms.is_some();
+    NetTopoInfo {
+        ssid,
+        signal_pct,
+        is_wifi,
+        gw_ip,
+        gw_ms,
+        ext_ms,
+        gw_ok,
+        ext_ok,
+        probed: true,
+    }
+}
+
+/// Non-blocking cached topology snapshot (refreshes every 6s in background).
+pub fn topo_snapshot() -> NetTopoInfo {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    struct Cache {
+        info: NetTopoInfo,
+        updated_at: Option<Instant>,
+        in_flight: bool,
+    }
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let m = CACHE.get_or_init(|| {
+        Mutex::new(Cache {
+            info: NetTopoInfo::default(),
+            updated_at: None,
+            in_flight: false,
+        })
+    });
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = g
+        .updated_at
+        .map(|t| t.elapsed() >= Duration::from_secs(6))
+        .unwrap_or(true);
+    if stale && !g.in_flight {
+        g.in_flight = true;
+        std::thread::spawn(move || {
+            let fresh = probe_topo_now();
+            if let Some(cell) = CACHE.get() {
+                let mut c = cell.lock().unwrap_or_else(|e| e.into_inner());
+                c.info = fresh;
+                c.updated_at = Some(Instant::now());
+                c.in_flight = false;
+            }
+            crate::tray::wake_ui();
+        });
+    }
+    g.info.clone()
 }
 
 /// Default gateway via GetBestRoute — locale-independent, no PowerShell and no
@@ -279,9 +397,781 @@ fn monitor_loop() {
     }
 }
 
+// ---- Real multi-stage speedtest engine ----
+
+#[derive(Clone, Copy)]
+pub struct SpeedNode {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub city_isp: &'static str,
+    pub host: &'static str,
+    pub probe_path: &'static str,
+    pub down_path: &'static str,
+    pub up_path: Option<&'static str>,
+    pub down_conns: usize,
+    pub up_conns: usize,
+}
+
+pub const SPEED_NODES: [SpeedNode; 6] = [
+    SpeedNode {
+        id: "auto",
+        label: "自动选优（国内高速节点）",
+        city_isp: "自动匹配低延迟高速节点",
+        host: "",
+        probe_path: "",
+        down_path: "",
+        up_path: None,
+        down_conns: 4,
+        up_conns: 2,
+    },
+    SpeedNode {
+        id: "aliyun",
+        label: "阿里云镜像 CDN（国内）",
+        city_isp: "阿里云 BGP · 多线高速",
+        host: "mirrors.aliyun.com",
+        probe_path: "/debian/ls-lR.gz",
+        down_path: "/debian/ls-lR.gz",
+        up_path: None,
+        down_conns: 4,
+        up_conns: 0,
+    },
+    SpeedNode {
+        id: "tencent",
+        label: "腾讯云镜像 CDN（国内）",
+        city_isp: "腾讯云 BGP · 多线高速",
+        host: "mirrors.cloud.tencent.com",
+        probe_path: "/debian/ls-lR.gz",
+        down_path: "/debian/ls-lR.gz",
+        up_path: None,
+        down_conns: 4,
+        up_conns: 0,
+    },
+    SpeedNode {
+        id: "huawei",
+        label: "华为云镜像 CDN（国内）",
+        city_isp: "华为云 BGP · 多线高速",
+        host: "mirrors.huaweicloud.com",
+        probe_path: "/debian/ls-lR.gz",
+        down_path: "/debian/ls-lR.gz",
+        up_path: None,
+        down_conns: 4,
+        up_conns: 0,
+    },
+    SpeedNode {
+        id: "ustc",
+        label: "中科大镜像（国内）",
+        city_isp: "合肥 · 教育网/多线",
+        host: "mirrors.ustc.edu.cn",
+        probe_path: "/debian/ls-lR.gz",
+        down_path: "/debian/ls-lR.gz",
+        up_path: None,
+        down_conns: 4,
+        up_conns: 0,
+    },
+    SpeedNode {
+        id: "cf_intl",
+        label: "Cloudflare（国际备用）",
+        city_isp: "Anycast · 国际节点",
+        host: "speed.cloudflare.com",
+        probe_path: "/__down?bytes=0",
+        down_path: "/__down?bytes=50000000",
+        up_path: Some("/__up"),
+        down_conns: 4,
+        up_conns: 2,
+    },
+];
+
+/// Fallback upload endpoints when the fastest download node is a read-only mirror CDN.
+const UPLOAD_FALLBACK_NODES: [(&str, &str, &str); 3] = [
+    ("中科大上传节点", "test.ustc.edu.cn", "/backend/empty.php"),
+    ("南京大学上传节点", "test.nju.edu.cn", "/backend/empty.php"),
+    ("Cloudflare 上传节点", "speed.cloudflare.com", "/__up"),
+];
+
+const CURL_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MIN_VALID_DOWN_BYTES: u64 = 1024 * 1024; // >= 1 MB real payload required
+const MIN_VALID_MBPS: f64 = 0.5;               // reject bogus 0.x Mbps throttled/error results
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SpeedPhase {
+    #[default]
+    Idle,
+    Latency,
+    Download,
+    Upload,
+    Done,
+    Cancelled,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpeedRecord {
+    pub timestamp: String,
+    pub node_label: String,
+    pub down_mbps: Option<f64>,
+    pub up_mbps: Option<f64>,
+    pub latency_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpeedUpdate {
+    pub phase: SpeedPhase,
+    pub active_node: Option<String>,
+    pub latency_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub down_mbps: Option<f64>,
+    pub up_mbps: Option<f64>,
+    /// Real-time 200ms throughput sample (Mbps) for the active phase curve.
+    pub sample_mbps: Option<f64>,
+    pub is_upload_sample: bool,
+    pub note: Option<String>,
+}
+
+fn speed_history_path() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"C:\Users\Public".into());
+    std::path::Path::new(&base).join("Barq").join("speedtest_history.tsv")
+}
+
+pub fn load_speed_history() -> Vec<SpeedRecord> {
+    let Ok(txt) = std::fs::read_to_string(speed_history_path()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in txt.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        out.push(SpeedRecord {
+            timestamp: parts[0].to_string(),
+            node_label: parts[1].to_string(),
+            down_mbps: parts[2].parse::<f64>().ok(),
+            up_mbps: parts[3].parse::<f64>().ok(),
+            latency_ms: parts[4].parse::<f64>().ok(),
+            jitter_ms: parts[5].parse::<f64>().ok(),
+        });
+    }
+    out
+}
+
+pub fn save_speed_history(records: &[SpeedRecord]) {
+    let p = speed_history_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut buf = String::new();
+    for r in records.iter().take(20) {
+        let fmt = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_default();
+        buf.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            r.timestamp.replace('\t', " "),
+            r.node_label.replace('\t', " "),
+            fmt(r.down_mbps),
+            fmt(r.up_mbps),
+            fmt(r.latency_ms),
+            fmt(r.jitter_ms),
+        ));
+    }
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, buf).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
+}
+
+/// Compute median and RFC 3550-style mean inter-sample jitter (ms) from raw
+/// probe latencies, discarding the first cold handshake sample when >= 2 exist.
+pub fn latency_stats(raw_ms: &[f64]) -> Option<(f64, f64)> {
+    let valid: Vec<f64> = raw_ms.iter().copied().filter(|x| x.is_finite() && *x > 0.0).collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let slice = if valid.len() >= 2 { &valid[1..] } else { &valid[..] };
+    let mut sorted = slice.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = sorted.len() / 2;
+    let median = if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) * 0.5
+    };
+    let jitter = if slice.len() >= 2 {
+        let diffs: f64 = slice.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+        diffs / (slice.len() - 1) as f64
+    } else {
+        0.0
+    };
+    Some((median, jitter))
+}
+
+/// Compute steady-state Mbps from cumulative byte counter delta over `elapsed_secs`.
+pub fn steady_mbps(bytes: u64, elapsed_secs: f64) -> Option<f64> {
+    if bytes == 0 || !elapsed_secs.is_finite() || elapsed_secs <= 0.05 {
+        return None;
+    }
+    Some((bytes as f64 * 8.0) / (elapsed_secs * 1_000_000.0))
+}
+
+fn build_https(host: &str, path: &str) -> String {
+    format!("https://{host}{path}")
+}
+
+fn measure_latency_stage(
+    node: &SpeedNode,
+    cancel: &AtomicBool,
+) -> Result<(f64, f64), String> {
+    use std::os::windows::process::CommandExt;
+    let url = build_https(node.host, node.probe_path);
+    let mut samples = Vec::with_capacity(5);
+    let mut last_code: Option<i32> = None;
+    for i in 0..5 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消".into());
+        }
+        let mut cmd = Command::new("curl.exe");
+        cmd.args([
+            "-s",
+            "-L",
+            "--fail",
+            "-A",
+            CURL_UA,
+            "-I",
+            "-o",
+            "NUL",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "4",
+            "-w",
+            "%{time_connect} %{time_starttransfer}",
+            &url,
+        ])
+        .creation_flags(0x0800_0000);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                let mut it = s.split_whitespace();
+                let conn = it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                let ttfb = it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                let chosen = if conn > 0.0 { conn * 1000.0 } else { ttfb * 1000.0 };
+                if chosen > 0.0 && chosen < 10_000.0 {
+                    samples.push(chosen);
+                }
+            } else {
+                last_code = out.status.code();
+                if i == 0 {
+                    break;
+                }
+            }
+        } else if i == 0 {
+            break;
+        }
+    }
+    latency_stats(&samples).ok_or_else(|| match last_code {
+        Some(22) => format!("{} 探测路径返回 HTTP 错误", node.label),
+        Some(28) => format!("{} 连接超时", node.label),
+        Some(6) => format!("{} DNS 解析失败", node.label),
+        _ => format!("{} 延迟探测不可达", node.label),
+    })
+}
+
+/// Distinguish speedtest-node unreachability from local internet outage.
+fn diagnose_speedtest_failure(
+    node_label: &str,
+    stage: &str,
+    is_auto: bool,
+    detail: &str,
+) -> String {
+    let domestic_ok = PUBLIC_PROBES.iter().any(|ip| ping(ip));
+    if domestic_ok {
+        if is_auto {
+            if detail.is_empty() {
+                "所有候选测速节点均不可用（本机国内网络正常，可能是节点限流或代理/防火墙拦截）".into()
+            } else {
+                format!("所有候选测速节点均不可用（本机国内网络正常）：{detail}")
+            }
+        } else if detail.is_empty() {
+            format!("测速节点「{node_label}」{stage}不可达（本机国内网络正常，建议改用「自动选优」或切换其他节点）")
+        } else {
+            format!("测速节点「{node_label}」{stage}失败：{detail}（本机国内网络正常，建议改用「自动选优」）")
+        }
+    } else {
+        "本机网络未连通外网（无法访问 223.5.5.5 / 114.114.114.114），请先执行网络诊断或检查路由器".into()
+    }
+}
+
+fn measure_download_stage(
+    node: &SpeedNode,
+    cancel: &AtomicBool,
+    on_sample: &mut impl FnMut(f64),
+) -> Result<f64, String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    use std::sync::Arc;
+
+    let total_bytes = Arc::new(AtomicU64::new(0));
+    let done_workers = Arc::new(AtomicU64::new(0));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::with_capacity(node.down_conns);
+
+    for _ in 0..node.down_conns {
+        let url = build_https(node.host, node.down_path);
+        let bytes = total_bytes.clone();
+        let done = done_workers.clone();
+        let stop = stop_flag.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut empty_runs = 0u8;
+            while !stop.load(Ordering::Relaxed) {
+                let mut child = match Command::new("curl.exe")
+                    .args([
+                        "-L",
+                        "--fail",
+                        "--silent",
+                        "-A",
+                        CURL_UA,
+                        "--connect-timeout",
+                        "4",
+                        "--max-time",
+                        "10",
+                        &url,
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(_) => break,
+                };
+                let mut run_bytes = 0u64;
+                if let Some(mut out) = child.stdout.take() {
+                    let mut buf = [0u8; 65536];
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            let _ = child.kill();
+                            break;
+                        }
+                        match out.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                run_bytes += n as u64;
+                                bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                if stop.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+                if run_bytes == 0 {
+                    empty_runs += 1;
+                    if empty_runs >= 2 {
+                        break;
+                    }
+                } else {
+                    empty_runs = 0;
+                }
+            }
+            done.fetch_add(1, Ordering::Relaxed);
+        }));
+    }
+
+    let start = std::time::Instant::now();
+    let warmup = Duration::from_millis(1500);
+    let max_dur = Duration::from_secs(8);
+    let mut warmup_bytes: Option<(std::time::Instant, u64)> = None;
+    let mut prev_t = start;
+    let mut prev_b = 0u64;
+
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let now = std::time::Instant::now();
+        let b = total_bytes.load(Ordering::Relaxed);
+        let dt = now.duration_since(prev_t).as_secs_f64();
+        if dt >= 0.05 {
+            let inst_mbps = ((b.saturating_sub(prev_b)) as f64 * 8.0) / (dt * 1_000_000.0);
+            if inst_mbps > 0.0 || now.duration_since(start) >= warmup {
+                on_sample(inst_mbps);
+            }
+            prev_t = now;
+            prev_b = b;
+        }
+        if warmup_bytes.is_none() && now.duration_since(start) >= warmup {
+            warmup_bytes = Some((now, b));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            stop_flag.store(true, Ordering::Relaxed);
+            for h in handles {
+                let _ = h.join();
+            }
+            return Err("已取消".into());
+        }
+        let finished = done_workers.load(Ordering::Relaxed) as usize >= node.down_conns;
+        if finished || now.duration_since(start) >= max_dur {
+            break;
+        }
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let end_t = std::time::Instant::now();
+    let end_b = total_bytes.load(Ordering::Relaxed);
+    for h in handles {
+        let _ = h.join();
+    }
+
+    if end_b < MIN_VALID_DOWN_BYTES {
+        return Err(format!(
+            "下载数据量过小（仅 {} KB），节点可能限流或返回异常页",
+            end_b / 1024
+        ));
+    }
+    let steady = if let Some((wt, wb)) = warmup_bytes {
+        let delta = end_b.saturating_sub(wb);
+        if delta >= MIN_VALID_DOWN_BYTES / 2 {
+            steady_mbps(delta, end_t.duration_since(wt).as_secs_f64())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mbps = steady
+        .or_else(|| steady_mbps(end_b, end_t.duration_since(start).as_secs_f64()))
+        .ok_or_else(|| "下载测速未收到有效数据".to_string())?;
+    if mbps < MIN_VALID_MBPS {
+        return Err(format!("下载速率异常偏低（{mbps:.2} Mbps），已判为无效结果"));
+    }
+    Ok(mbps)
+}
+
+fn measure_upload_url(
+    host: &str,
+    up_path: &str,
+    conns: usize,
+    cancel: &AtomicBool,
+    on_sample: &mut impl FnMut(f64),
+) -> Result<Option<f64>, String> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    use std::sync::Arc;
+
+    if conns == 0 {
+        return Ok(None);
+    }
+
+    let total_bytes = Arc::new(AtomicU64::new(0));
+    let done_workers = Arc::new(AtomicU64::new(0));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::with_capacity(conns);
+
+    for _ in 0..conns {
+        let url = build_https(host, up_path);
+        let bytes = total_bytes.clone();
+        let done = done_workers.clone();
+        let stop = stop_flag.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut empty_runs = 0u8;
+            while !stop.load(Ordering::Relaxed) {
+                let mut child = match Command::new("curl.exe")
+                    .args([
+                        "-L",
+                        "--fail",
+                        "--silent",
+                        "-A",
+                        CURL_UA,
+                        "-X",
+                        "POST",
+                        "-H",
+                        "Content-Type: application/octet-stream",
+                        "--data-binary",
+                        "@-",
+                        "-o",
+                        "NUL",
+                        "--connect-timeout",
+                        "4",
+                        "--max-time",
+                        "9",
+                        &url,
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(_) => break,
+                };
+                let mut sent = 0usize;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let chunk = [0x55u8; 65536];
+                    let cap = 8 * 1024 * 1024;
+                    while sent < cap && !stop.load(Ordering::Relaxed) {
+                        match stdin.write(&chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                sent += n;
+                                bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    drop(stdin);
+                }
+                if stop.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                }
+                let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+                if !ok || sent < 65536 {
+                    empty_runs += 1;
+                    if empty_runs >= 2 {
+                        break;
+                    }
+                } else {
+                    empty_runs = 0;
+                }
+            }
+            done.fetch_add(1, Ordering::Relaxed);
+        }));
+    }
+
+    let start = std::time::Instant::now();
+    let warmup = Duration::from_millis(1200);
+    let max_dur = Duration::from_secs(7);
+    let mut warmup_bytes: Option<(std::time::Instant, u64)> = None;
+    let mut prev_t = start;
+    let mut prev_b = 0u64;
+
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let now = std::time::Instant::now();
+        let b = total_bytes.load(Ordering::Relaxed);
+        let dt = now.duration_since(prev_t).as_secs_f64();
+        if dt >= 0.05 {
+            let inst_mbps = ((b.saturating_sub(prev_b)) as f64 * 8.0) / (dt * 1_000_000.0);
+            if inst_mbps > 0.0 || now.duration_since(start) >= warmup {
+                on_sample(inst_mbps);
+            }
+            prev_t = now;
+            prev_b = b;
+        }
+        if warmup_bytes.is_none() && now.duration_since(start) >= warmup {
+            warmup_bytes = Some((now, b));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            stop_flag.store(true, Ordering::Relaxed);
+            for h in handles {
+                let _ = h.join();
+            }
+            return Err("已取消".into());
+        }
+        let finished = done_workers.load(Ordering::Relaxed) as usize >= conns;
+        if finished || now.duration_since(start) >= max_dur {
+            break;
+        }
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let end_t = std::time::Instant::now();
+    let end_b = total_bytes.load(Ordering::Relaxed);
+    for h in handles {
+        let _ = h.join();
+    }
+
+    if end_b < 256 * 1024 {
+        return Ok(None);
+    }
+    let steady = if let Some((wt, wb)) = warmup_bytes {
+        let delta = end_b.saturating_sub(wb);
+        if delta >= 128 * 1024 {
+            steady_mbps(delta, end_t.duration_since(wt).as_secs_f64())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mbps = steady
+        .or_else(|| steady_mbps(end_b, end_t.duration_since(start).as_secs_f64()))
+        .filter(|v| *v >= 0.2);
+    Ok(mbps)
+}
+
+/// Run a real 3-stage speedtest (Latency/Jitter -> Multi-conn Download -> Upload)
+/// with China-mainland-first auto-selection, failover, and explicit node-vs-local
+/// failure diagnosis.
+pub fn run_speedtest(
+    node_idx: usize,
+    cancel: &AtomicBool,
+    mut on_update: impl FnMut(SpeedUpdate),
+) -> Result<SpeedRecord, String> {
+    let is_auto = node_idx == 0 || node_idx >= SPEED_NODES.len();
+    let candidates: Vec<&SpeedNode> = if is_auto {
+        SPEED_NODES.iter().skip(1).collect()
+    } else {
+        vec![&SPEED_NODES[node_idx]]
+    };
+
+    let mut chosen: Option<(&SpeedNode, f64, f64, f64)> = None;
+    let mut node_errors: Vec<String> = Vec::new();
+    for cand in &candidates {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消".into());
+        }
+        on_update(SpeedUpdate {
+            phase: SpeedPhase::Latency,
+            active_node: Some(cand.label.to_string()),
+            latency_ms: None,
+            jitter_ms: None,
+            down_mbps: None,
+            up_mbps: None,
+            sample_mbps: None,
+            is_upload_sample: false,
+            note: Some(format!("正在探测 {} 延迟与抖动…", cand.label)),
+        });
+        let (lat, jit) = match measure_latency_stage(cand, cancel) {
+            Ok(v) => v,
+            Err(e) if e == "已取消" => return Err(e),
+            Err(e) => {
+                if is_auto {
+                    node_errors.push(e);
+                    continue;
+                }
+                return Err(diagnose_speedtest_failure(cand.label, "延迟探测", false, &e));
+            }
+        };
+
+        on_update(SpeedUpdate {
+            phase: SpeedPhase::Download,
+            active_node: Some(cand.label.to_string()),
+            latency_ms: Some(lat),
+            jitter_ms: Some(jit),
+            down_mbps: None,
+            up_mbps: None,
+            sample_mbps: None,
+            is_upload_sample: false,
+            note: Some(format!(
+                "{} · {} 并发下载测速中（前 1.5s 预热不计入均值）…",
+                cand.label, cand.down_conns
+            )),
+        });
+        match measure_download_stage(cand, cancel, &mut |sample| {
+            on_update(SpeedUpdate {
+                phase: SpeedPhase::Download,
+                active_node: Some(cand.label.to_string()),
+                latency_ms: Some(lat),
+                jitter_ms: Some(jit),
+                down_mbps: Some(sample),
+                up_mbps: None,
+                sample_mbps: Some(sample),
+                is_upload_sample: false,
+                note: None,
+            });
+        }) {
+            Ok(down) => {
+                chosen = Some((cand, lat, jit, down));
+                break;
+            }
+            Err(e) if e == "已取消" => return Err(e),
+            Err(e) => {
+                if is_auto {
+                    node_errors.push(format!("{}: {e}", cand.label));
+                    continue;
+                }
+                return Err(diagnose_speedtest_failure(cand.label, "下载通道", false, &e));
+            }
+        }
+    }
+
+    let Some((node, lat, jit, down)) = chosen else {
+        let summary = node_errors
+            .into_iter()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("；");
+        return Err(diagnose_speedtest_failure("", "", is_auto, &summary));
+    };
+
+    let mut up: Option<f64> = None;
+    let mut upload_targets: Vec<(&str, &str, &str, usize)> = Vec::new();
+    if let Some(up_path) = node.up_path {
+        if node.up_conns > 0 {
+            upload_targets.push((node.label, node.host, up_path, node.up_conns));
+        }
+    }
+    for (label, host, path) in UPLOAD_FALLBACK_NODES {
+        if !upload_targets.iter().any(|(_, h, p, _)| *h == host && *p == path) {
+            upload_targets.push((label, host, path, 2));
+        }
+    }
+
+    for (up_label, up_host, up_path, up_conns) in upload_targets {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消".into());
+        }
+        on_update(SpeedUpdate {
+            phase: SpeedPhase::Upload,
+            active_node: Some(node.label.to_string()),
+            latency_ms: Some(lat),
+            jitter_ms: Some(jit),
+            down_mbps: Some(down),
+            up_mbps: None,
+            sample_mbps: None,
+            is_upload_sample: true,
+            note: Some(format!("{up_label} · {up_conns} 并发上传测速中…")),
+        });
+        match measure_upload_url(up_host, up_path, up_conns, cancel, &mut |sample| {
+            on_update(SpeedUpdate {
+                phase: SpeedPhase::Upload,
+                active_node: Some(node.label.to_string()),
+                latency_ms: Some(lat),
+                jitter_ms: Some(jit),
+                down_mbps: Some(down),
+                up_mbps: Some(sample),
+                sample_mbps: Some(sample),
+                is_upload_sample: true,
+                note: None,
+            });
+        }) {
+            Ok(Some(v)) => {
+                up = Some(v);
+                break;
+            }
+            Ok(None) => continue,
+            Err(e) if e == "已取消" => return Err(e),
+            Err(_) => continue,
+        }
+    }
+
+    let ts = crate::events::fmt_time(now_secs());
+    let rec = SpeedRecord {
+        timestamp: ts,
+        node_label: node.label.to_string(),
+        down_mbps: Some(down),
+        up_mbps: up,
+        latency_ms: Some(lat),
+        jitter_ms: Some(jit),
+    };
+    on_update(SpeedUpdate {
+        phase: SpeedPhase::Done,
+        active_node: Some(node.label.to_string()),
+        latency_ms: Some(lat),
+        jitter_ms: Some(jit),
+        down_mbps: Some(down),
+        up_mbps: up,
+        sample_mbps: None,
+        is_upload_sample: false,
+        note: None,
+    });
+    Ok(rec)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_intranet_ipv4;
+    use super::{is_intranet_ipv4, latency_stats, steady_mbps};
 
     #[test]
     fn intranet_and_cgnat_whitelist() {
@@ -301,5 +1191,21 @@ mod tests {
         for bad in ["100.63.255.255", "100.128.0.0", "172.15.0.1", "172.32.0.1", "8.8.8.8", "1.1.1.1"] {
             assert!(!is_intranet_ipv4(bad), "expected public IP for {bad}");
         }
+    }
+
+    #[test]
+    fn latency_discards_cold_probe_and_computes_jitter() {
+        let (med, jit) = latency_stats(&[200.0, 20.0, 24.0, 22.0, 26.0]).unwrap();
+        assert!((med - 23.0).abs() < 1e-6);
+        assert!((jit - 10.0 / 3.0).abs() < 1e-6);
+        assert!(latency_stats(&[]).is_none());
+    }
+
+    #[test]
+    fn steady_mbps_uses_decimal_megabits() {
+        let m = steady_mbps(12_500_000, 1.0).unwrap();
+        assert!((m - 100.0).abs() < 1e-6);
+        assert!(steady_mbps(0, 1.0).is_none());
+        assert!(steady_mbps(1000, 0.01).is_none());
     }
 }

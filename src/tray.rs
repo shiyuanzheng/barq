@@ -18,6 +18,7 @@ pub mod pages {
     pub const HARDWARE: usize = 5;
     pub const CLEAN: usize = 6;
     pub const SETTINGS: usize = 7;
+    pub const DEVICES: usize = 8;
 }
 
 /// A mode-change request from any surface (tray / hotkey / palette / cards).
@@ -191,11 +192,84 @@ type LRESULT = isize;
 const WM_NULL: u32 = 0x0000;
 const WM_CLOSE: u32 = 0x0010;
 const WM_DESTROY: u32 = 0x0002;
+const WM_TIMECHANGE: u32 = 0x001E;
+const WM_TIMER: u32 = 0x0113;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_HOTKEY: u32 = 0x0312;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const TIMER_OSD_WATCH: usize = 101;
+const TIMER_LIGHT_SWITCH: usize = 102;
+const HOTKEY_LIGHT_SWITCH_ID: i32 = 0x4251;
+const VK_CAPITAL: i32 = 0x14;
 const WM_APP: u32 = 0x8000;
 const TRAY_MSG: u32 = WM_APP + 1;
 const WAKE_MSG: u32 = WM_APP + 3;
+const LIGHT_SWITCH_SYNC_MSG: u32 = WM_APP + 5;
+
+/// Notify the running headless tray daemon to re-register the Light Switch
+/// global hotkey and re-evaluate the auto-switch schedule immediately.
+pub fn sync_light_switch_daemon() {
+    unsafe {
+        let h = FindWindowW(wide("BarqTray").as_ptr(), std::ptr::null());
+        if !h.is_null() {
+            PostMessageW(h, LIGHT_SWITCH_SYNC_MSG, 0, 0);
+        }
+    }
+}
+
+unsafe fn register_light_switch_hotkey(hwnd: HWND) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterHotKey(hwnd: HWND, id: i32, mods: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: HWND, id: i32) -> i32;
+    }
+    let _ = UnregisterHotKey(hwnd, HOTKEY_LIGHT_SWITCH_ID);
+    let preset = crate::light_switch::hotkey_preset();
+    let Some((mods, vk)) = preset.win32_spec() else {
+        crate::light_switch::set_hotkey_status(None);
+        return;
+    };
+    if RegisterHotKey(hwnd, HOTKEY_LIGHT_SWITCH_ID, mods, vk) != 0 {
+        crate::light_switch::set_hotkey_status(None);
+        crate::events::log(
+            crate::events::Level::Info,
+            "light_switch",
+            format!("全局热键已注册：{}", preset.label()),
+        );
+    } else {
+        let err = crate::ffi::last_err();
+        let msg = if err == 1409 {
+            format!("{} 已被其他程序占用（可能是 PowerToys），请更换组合", preset.label())
+        } else {
+            format!("{} 注册失败 (Win32 err={err})", preset.label())
+        };
+        crate::light_switch::set_hotkey_status(Some(&msg));
+        crate::events::log(crate::events::Level::Warn, "light_switch", msg);
+    }
+}
+
+static LAST_ON_BATTERY: AtomicIsize = AtomicIsize::new(-1);
+
+/// Signal any live UI process to refresh power/charging state immediately.
+pub fn signal_power_changed() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> crate::ffi::HANDLE;
+        fn SetEvent(h: crate::ffi::HANDLE) -> i32;
+    }
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide("Local\\BarqPowerChanged").as_ptr());
+        if !h.is_null() {
+            SetEvent(h);
+            crate::ffi::CloseHandle(h);
+        }
+    }
+}
 const NIM_ADD: u32 = 0;
 const NIM_DELETE: u32 = 2;
 const NIF_MESSAGE: u32 = 1;
@@ -275,6 +349,10 @@ extern "system" {
     fn SetWindowLongPtrW(hwnd: HWND, idx: i32, value: isize) -> isize;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
     fn IsIconic(hwnd: HWND) -> i32;
+    fn ChangeWindowMessageFilterEx(hwnd: HWND, msg: u32, action: u32, info: *mut c_void) -> i32;
+    fn SetTimer(hwnd: HWND, id: usize, elapse: u32, func: *mut c_void) -> usize;
+    fn KillTimer(hwnd: HWND, id: usize) -> i32;
+    fn GetKeyState(vk: i32) -> i16;
 }
 #[link(name = "shell32")]
 extern "system" {
@@ -296,7 +374,17 @@ pub fn spawn() {
 
 /// Run the headless daemon directly on the current thread (no GPUI, no D3D11,
 /// ~6-12 MB Private Bytes). Opens the UI child process only on demand.
-pub fn run_daemon(open_ui_on_start: bool) {
+pub fn run_daemon(open_ui_on_start: bool, uac_declined: bool) {
+    // Per-monitor DPI awareness for crisp native-flyout GDI text at 175%.
+    // Safe for the tray: GetCursorPos/TrackPopupMenu stay consistent in
+    // physical pixels once the whole process is aware.
+    unsafe {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetProcessDpiAwarenessContext(v: isize) -> i32;
+        }
+        SetProcessDpiAwarenessContext(-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    }
     crate::events::load();
     crate::history::load();
     crate::net::set_repair_count(crate::settings::get_u64("net_repair_count", 0));
@@ -309,9 +397,11 @@ pub fn run_daemon(open_ui_on_start: bool) {
         "daemon",
         format!("started · pid {} (headless)", std::process::id()),
     );
+    crate::daemon_ipc::start_server();
     spawn_daemon_loop();
     if open_ui_on_start {
-        spawn_ui(&[], std::process::id());
+        let args: &[&str] = if uac_declined { &["--uac-declined"] } else { &[] };
+        spawn_ui(args, std::process::id());
     }
     unsafe { tray_thread(); }
 }
@@ -408,10 +498,12 @@ fn spawn_daemon_loop() {
 /// Load the embedded Barq application icon (resource ID 1) at the given pixel
 /// size, falling back to LoadIconW / IDI_APPLICATION if unavailable.
 pub unsafe fn load_app_icon(size: i32) -> HICON {
+    crate::barq::log(&format!("load_app_icon({size}) enter"));
     const IMAGE_ICON: u32 = 1;
     const LR_DEFAULTCOLOR: u32 = 0;
     let inst = GetModuleHandleW(std::ptr::null());
     let h = LoadImageW(inst, 1usize as *const u16, IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
+    crate::barq::log(&format!("load_app_icon({size}) LoadImageW done"));
     if !h.is_null() {
         return h;
     }
@@ -430,8 +522,18 @@ pub fn wake_existing_daemon() -> bool {
         fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> crate::ffi::HANDLE;
     }
     const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
     let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide("Local\\BarqSingleInstance").as_ptr()) };
     if h.is_null() {
+        if crate::ffi::last_err() == ERROR_ACCESS_DENIED {
+            unsafe {
+                let tw = FindWindowW(wide("BarqTray").as_ptr(), std::ptr::null());
+                if !tw.is_null() {
+                    PostMessageW(tw, WAKE_MSG, 0, 0);
+                    return true;
+                }
+            }
+        }
         return false;
     }
     unsafe {
@@ -547,6 +649,10 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 if ev == WM_LBUTTONUP {
                     static LAST_SPAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     let now = crate::ffi::GetTickCount64();
+                    // Option 2: native in-daemon flyout first (≤150 ms target).
+                    if crate::flyout_native::toggle_request() {
+                        return 0;
+                    }
                     if !signal_flyout_toggle() && crate::settings::get_bool("flyout", true) {
                         let prev = LAST_SPAWN.load(Ordering::Relaxed);
                         if now.saturating_sub(prev) >= 800 {
@@ -559,9 +665,100 @@ extern "system" fn tray_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 }
                 0
             }
+            WM_POWERBROADCAST if w == PBT_APMPOWERSTATUSCHANGE => {
+                let on_batt = crate::saver::on_battery();
+                let cur = if on_batt { 1isize } else { 0isize };
+                let prev = LAST_ON_BATTERY.swap(cur, Ordering::Relaxed);
+                signal_power_changed();
+                if prev != -1 && prev != cur {
+                    let batt = crate::saver::battery_percent();
+                    crate::events::log(
+                        crate::events::Level::Info,
+                        "daemon",
+                        if on_batt {
+                            "ac: unplugged (event)".to_string()
+                        } else {
+                            format!(
+                                "ac: plugged (event) · battery {}%",
+                                batt.map(|p| p.to_string()).unwrap_or_else(|| "—".into())
+                            )
+                        },
+                    );
+                    if crate::settings::get_bool("osd", true) {
+                        let (t, sub, g) = if on_batt {
+                            ("已切换电池供电", format!("剩余 {}%", batt.map(|p| p.to_string()).unwrap_or_else(|| "—".into())), "电")
+                        } else {
+                            ("电源已接入", format!("当前电量 {}%", batt.map(|p| p.to_string()).unwrap_or_else(|| "—".into())), "充")
+                        };
+                        spawn_ui(&["--osd", t, &sub, g], std::process::id());
+                    }
+                }
+                1
+            }
+            WM_POWERBROADCAST if w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND => {
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    crate::light_switch::tick_daemon("wake");
+                });
+                1
+            }
+            WM_TIMECHANGE => {
+                std::thread::spawn(|| crate::light_switch::tick_daemon("schedule"));
+                0
+            }
+            WM_HOTKEY if w as i32 == HOTKEY_LIGHT_SWITCH_ID => {
+                std::thread::spawn(|| {
+                    let _ = crate::light_switch::toggle_manual("hotkey");
+                });
+                0
+            }
+            LIGHT_SWITCH_SYNC_MSG => {
+                register_light_switch_hotkey(hwnd);
+                std::thread::spawn(|| crate::light_switch::tick_daemon("schedule"));
+                0
+            }
+            WM_TIMER if w == TIMER_LIGHT_SWITCH => {
+                std::thread::spawn(|| crate::light_switch::tick_daemon("schedule"));
+                0
+            }
+            WM_TIMER if w == TIMER_OSD_WATCH => {
+                static PREV_CAPS: AtomicIsize = AtomicIsize::new(-1);
+                static PREV_MIC: AtomicIsize = AtomicIsize::new(-1);
+                static TICK_N: AtomicU32 = AtomicU32::new(0);
+                let caps_on = (GetKeyState(VK_CAPITAL) & 1) != 0;
+                let caps_v = if caps_on { 1isize } else { 0isize };
+                let prev_c = PREV_CAPS.swap(caps_v, Ordering::Relaxed);
+                if prev_c != -1 && prev_c != caps_v && crate::settings::get_bool("osd", true) {
+                    if caps_on {
+                        spawn_ui(&["--osd", "Caps Lock 开启", "大写锁定已启用", "A"], std::process::id());
+                    } else {
+                        spawn_ui(&["--osd", "Caps Lock 关闭", "已恢复小写输入", "a"], std::process::id());
+                    }
+                }
+                let tn = TICK_N.fetch_add(1, Ordering::Relaxed);
+                if tn % 2 == 0 {
+                    if let Some(muted) = crate::media::mic_muted() {
+                        let mv = if muted { 1isize } else { 0isize };
+                        let prev_m = PREV_MIC.swap(mv, Ordering::Relaxed);
+                        if prev_m != -1 && prev_m != mv && crate::settings::get_bool("osd", true) {
+                            if muted {
+                                spawn_ui(&["--osd", "麦克风已静音", "默认输入设备已关闭", "麦"], std::process::id());
+                            } else {
+                                spawn_ui(&["--osd", "麦克风已开启", "默认输入设备已恢复", "麦"], std::process::id());
+                            }
+                        }
+                    }
+                }
+                0
+            }
             WAKE_MSG => { show_main(); 0 }
             WM_CLOSE => { DestroyWindow(hwnd); 0 }
             WM_DESTROY => {
+                KillTimer(hwnd, TIMER_OSD_WATCH);
+                KillTimer(hwnd, TIMER_LIGHT_SWITCH);
+                #[link(name = "user32")]
+                extern "system" { fn UnregisterHotKey(hwnd: HWND, id: i32) -> i32; }
+                let _ = UnregisterHotKey(hwnd, HOTKEY_LIGHT_SWITCH_ID);
                 let p = nid_ptr(hwnd);
                 if !p.is_null() {
                     Shell_NotifyIconW(NIM_DELETE, p);
@@ -611,6 +808,12 @@ unsafe fn tray_thread() {
         eprintln!("barq: CreateWindowExW(BarqTrayHost) failed err={}", crate::ffi::last_err());
         return;
     }
+    const MSGFLT_ALLOW: u32 = 1;
+    let _ = ChangeWindowMessageFilterEx(hwnd, WAKE_MSG, MSGFLT_ALLOW, std::ptr::null_mut());
+    let _ = ChangeWindowMessageFilterEx(hwnd, LIGHT_SWITCH_SYNC_MSG, MSGFLT_ALLOW, std::ptr::null_mut());
+
+    // Option 2: hidden native flyout on this same thread/message loop.
+    crate::flyout_native::create_on_tray_thread();
 
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -626,16 +829,25 @@ unsafe fn tray_thread() {
     let nid_ptr = Box::into_raw(Box::new(nid));
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, nid_ptr as isize);
     if Shell_NotifyIconW(NIM_ADD, nid_ptr) == 0 {
+        crate::barq::log("NIM_ADD first attempt failed; retrying in 500ms");
         std::thread::sleep(std::time::Duration::from_millis(500));
         if Shell_NotifyIconW(NIM_ADD, nid_ptr) == 0 {
+            crate::barq::log("NIM_ADD failed twice; tray icon unavailable");
             eprintln!("barq: Shell_NotifyIconW(NIM_ADD) failed twice; tray icon unavailable");
         }
     }
+    LAST_ON_BATTERY.store(if crate::saver::on_battery() { 1 } else { 0 }, Ordering::Relaxed);
+    SetTimer(hwnd, TIMER_OSD_WATCH, 150, std::ptr::null_mut());
+    SetTimer(hwnd, TIMER_LIGHT_SWITCH, 30_000, std::ptr::null_mut());
+    register_light_switch_hotkey(hwnd);
+    std::thread::spawn(|| crate::light_switch::tick_daemon("startup"));
+    crate::barq::log("tray icon added; entering message loop");
 
     let mut m: MSG = std::mem::zeroed();
     while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
+    crate::barq::log(&format!("tray message loop ended (GetMessageW<=0); exiting"));
     std::process::exit(0);
 }

@@ -93,8 +93,36 @@ pub fn core_kinds() -> &'static [u8] {
     })
 }
 
+/// Pair a value ring with the monotonic sample timestamps (ms) for Argus charts.
+pub fn zip_series(ts: &[f64], vals: &[f32]) -> Vec<(f64, Option<f64>)> {
+    let n = vals.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if ts.len() == n {
+        return ts
+            .iter()
+            .zip(vals.iter())
+            .map(|(&t, &v)| (t, if v.is_finite() { Some(v as f64) } else { None }))
+            .collect();
+    }
+    // Align from the tail when a device/sensor history is shorter than sample_ts.
+    if ts.len() > n {
+        let tail = &ts[ts.len() - n..];
+        return tail
+            .iter()
+            .zip(vals.iter())
+            .map(|(&t, &v)| (t, if v.is_finite() { Some(v as f64) } else { None }))
+            .collect();
+    }
+    let end_ms = ts.last().copied().unwrap_or_else(crate::barq::charts::monotonic_ms);
+    crate::barq::charts::synthetic_series(vals, end_ms, 1000.0)
+}
+
 #[derive(Clone)]
 pub struct MonState {
+    /// Monotonic sample timestamps in milliseconds, aligned with `cpu`/`mem`/`rw`/`net`/`gpu`.
+    pub sample_ts: Vec<f64>,
     pub cpu: Vec<f32>,
     pub mem: Vec<f32>,
     pub rw: Vec<f32>,
@@ -102,8 +130,38 @@ pub struct MonState {
     pub gpu: Vec<f32>,
     /// Per-logical-core utilization (PDH Processor Information), NaN when absent.
     pub cores: Vec<f32>,
+    /// Per-logical-core frequency in MHz (CallNtPowerInformation).
+    pub core_freqs_mhz: Vec<f32>,
     /// 'P' / 'E' / '?' per logical core (CPUID core-type probe).
     pub core_kinds: &'static [u8],
+    /// Live CPU frequency in GHz (effective when sensor active, else OS reported).
+    pub cpu_freq_ghz: f32,
+    /// Live CPU package power in watts (NAN when sensor off).
+    pub cpu_power_w: f32,
+    /// Physical memory used and total in bytes.
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    /// Committed memory used and limit in bytes (pagefile + physical).
+    pub mem_commit_bytes: u64,
+    pub mem_commit_limit_bytes: u64,
+    /// P-core and E-core average live frequency in GHz.
+    pub p_core_avg_ghz: Option<f32>,
+    pub e_core_avg_ghz: Option<f32>,
+    /// Session battery power min/max in watts (signed: negative = discharging).
+    pub batt_min_w: Option<f32>,
+    pub batt_max_w: Option<f32>,
+    /// Per-physical-disk telemetry (Argus-adapted).
+    pub disks: Vec<crate::telemetry::disk::DiskSnapshot>,
+    /// Per-network-adapter telemetry (Argus-adapted, WLAN/Tailscale/FlClash separated).
+    pub nics: Vec<crate::telemetry::net::NicSnapshot>,
+    /// 60-second CPU temperature & power history and internal sensors.
+    pub thermal_power: crate::telemetry::sensors::ThermalPowerSummary,
+    /// Honest PawnIO driver / authorization status.
+    pub pawnio_status: crate::telemetry::sensors::PawnIoStatus,
+    /// Optional GPU power/temperature from vendor API.
+    pub gpu_extra: crate::telemetry::gpu::GpuExtra,
+    /// Native Windows IOCTL battery telemetry.
+    pub batt: crate::telemetry::battery::BatteryTelemetry,
     /// Self footprint: process CPU% (whole machine) and working set MB.
     pub self_cpu: f32,
     pub self_mem_mb: f32,
@@ -124,7 +182,7 @@ pub struct MonState {
     pub cards: MonCards,
 }
 
-/// Display strings for the five overview monitor cards.
+/// Display strings for the overview monitor cards.
 #[derive(Clone, Default)]
 pub struct MonCards {
     pub cpu_big: String,
@@ -146,13 +204,31 @@ pub struct MonCards {
 impl Default for MonState {
     fn default() -> Self {
         MonState {
+            sample_ts: Vec::new(),
             cpu: Vec::new(),
             mem: Vec::new(),
             rw: Vec::new(),
             net: Vec::new(),
             gpu: Vec::new(),
             cores: Vec::new(),
+            core_freqs_mhz: Vec::new(),
             core_kinds: &[],
+            cpu_freq_ghz: f32::NAN,
+            cpu_power_w: f32::NAN,
+            mem_used_bytes: 0,
+            mem_total_bytes: 0,
+            mem_commit_bytes: 0,
+            mem_commit_limit_bytes: 0,
+            p_core_avg_ghz: None,
+            e_core_avg_ghz: None,
+            batt_min_w: None,
+            batt_max_w: None,
+            disks: Vec::new(),
+            nics: Vec::new(),
+            thermal_power: crate::telemetry::sensors::ThermalPowerSummary::default(),
+            pawnio_status: crate::telemetry::sensors::PawnIoStatus::NotInstalled,
+            gpu_extra: crate::telemetry::gpu::GpuExtra::default(),
+            batt: crate::telemetry::battery::BatteryTelemetry::default(),
             self_cpu: f32::NAN,
             self_mem_mb: f32::NAN,
             sample_secs: 1.0,
@@ -168,6 +244,7 @@ impl Default for MonState {
 }
 
 struct Monitor {
+    sample_ts: VecDeque<f64>,
     cpu: VecDeque<f32>,
     mem: VecDeque<f32>,
     rw: VecDeque<f32>,
@@ -176,6 +253,11 @@ struct Monitor {
     gpu: VecDeque<f32>,
     mem_used: u64,
     mem_total: u64,
+    mem_commit: u64,
+    mem_commit_limit: u64,
+    batt_min_w: Option<f32>,
+    batt_max_w: Option<f32>,
+    last_batt_w: Option<f32>,
     disk_ok: bool,
     net_ok: bool,
     gpu_ok: bool,
@@ -211,16 +293,26 @@ struct Monitor {
     pdh_ticks: u32,
     prev_if: HashMap<u32, (u32, u32)>,
     net_init: bool,
-    /// Cached GetIfTable size hint: skips the extra size-probe call per tick;
-    /// grown on demand when the table no longer fits.
     if_buf_size: u32,
-    /// Scratch map swapped with prev_if each tick so both allocations persist.
     scratch_if: HashMap<u32, (u32, u32)>,
+    core_freqs_mhz: Vec<f32>,
+    core_vid_v: f32,
+    tjmax_c: f32,
+    disk_tracker: crate::telemetry::disk::DiskTracker,
+    net_tracker: crate::telemetry::net::NetTracker,
+    sensor_hist: crate::telemetry::sensors::SensorHistory,
+    last_disks: Vec<crate::telemetry::disk::DiskSnapshot>,
+    last_nics: Vec<crate::telemetry::net::NicSnapshot>,
+    last_gpu_extra: crate::telemetry::gpu::GpuExtra,
+    last_batt: crate::telemetry::battery::BatteryTelemetry,
+    pawnio_present: Option<bool>,
+    tick_count: u32,
 }
 
 impl Monitor {
     fn new() -> Self {
         Monitor {
+            sample_ts: VecDeque::new(),
             cpu: VecDeque::new(),
             mem: VecDeque::new(),
             rw: VecDeque::new(),
@@ -229,6 +321,11 @@ impl Monitor {
             gpu: VecDeque::new(),
             mem_used: 0,
             mem_total: 0,
+            mem_commit: 0,
+            mem_commit_limit: 0,
+            batt_min_w: None,
+            batt_max_w: None,
+            last_batt_w: None,
             disk_ok: false,
             net_ok: false,
             gpu_ok: false,
@@ -266,6 +363,18 @@ impl Monitor {
             net_init: false,
             if_buf_size: 0,
             scratch_if: HashMap::new(),
+            core_freqs_mhz: Vec::new(),
+            core_vid_v: f32::NAN,
+            tjmax_c: f32::NAN,
+            disk_tracker: crate::telemetry::disk::DiskTracker::new(),
+            net_tracker: crate::telemetry::net::NetTracker::new(),
+            sensor_hist: crate::telemetry::sensors::SensorHistory::new(),
+            last_disks: Vec::new(),
+            last_nics: Vec::new(),
+            last_gpu_extra: crate::telemetry::gpu::GpuExtra::default(),
+            last_batt: crate::telemetry::battery::BatteryTelemetry::default(),
+            pawnio_present: None,
+            tick_count: 0,
         }
     }
 
@@ -276,7 +385,16 @@ impl Monitor {
         dq.push_back(v);
     }
 
+    fn push_ts(dq: &mut VecDeque<f64>, v: f64) {
+        if dq.len() == CAP {
+            dq.pop_front();
+        }
+        dq.push_back(v);
+    }
+
     fn tick(&mut self) {
+        let tick_ts_ms = crate::barq::charts::monotonic_ms();
+        Self::push_ts(&mut self.sample_ts, tick_ts_ms);
         // CPU: GetSystemTimes differential (kernel includes idle; total = kernel + user)
         let mut idle = FILETIME { lo: 0, hi: 0 };
         let mut kernel = FILETIME { lo: 0, hi: 0 };
@@ -307,6 +425,8 @@ impl Monitor {
             if GlobalMemoryStatusEx(&mut ms) != 0 {
                 self.mem_used = ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys);
                 self.mem_total = ms.ullTotalPhys;
+                self.mem_commit = ms.ullTotalPageFile.saturating_sub(ms.ullAvailPageFile);
+                self.mem_commit_limit = ms.ullTotalPageFile;
             }
         }
         let mem_pct = if self.mem_total > 0 {
@@ -327,11 +447,15 @@ impl Monitor {
                     if r == 0 && w == 0 && ic == 0 {
                         self.query = q;
                         self.pdh_ok = true;
-                        // GPU instances are expanded lazily inside gpu_max():
-                        // PdhGetFormattedCounterArrayW is unusable on this OS
-                        // (native AV inside pdh.dll, probe-verified #106), so
-                        // each engine instance becomes an individual counter.
+                        // Prime PDH baseline + GPU counters immediately on first init
+                        // (runs on background sampler thread, never blocks UI first frame)
+                        // so tick 1 already produces real Disk and GPU values.
+                        if PdhCollectQueryData(self.query) == 0 {
+                            self.pdh_ticks = 1;
+                        }
                         self.gpu_ok = true;
+                        let _ = self.gpu_max();
+                        std::thread::sleep(std::time::Duration::from_millis(80));
                     } else {
                         PdhCloseQuery(q);
                         self.pdh_failed = true;
@@ -357,7 +481,7 @@ impl Monitor {
                             rw = (r + w) as f32;
                             act = (100.0 - ip as f32).clamp(0.0, 100.0);
                         }
-                        if self.gpu_ok && (self.pdh_ticks % 2 == 0 || self.gpu_ticks < 2) {
+                        if self.gpu_ok && (!self.last_gpu.is_finite() || self.pdh_ticks % 2 == 0 || self.gpu_ticks < 2) {
                             let (mx, ty) = self.gpu_max();
                             gpu = mx;
                             if mx.is_finite() {
@@ -425,73 +549,21 @@ impl Monitor {
             GPU_DED_MB.store(if any { (sum / 1_048_576.0) as f32 } else { f32::NAN }, Ordering::Relaxed);
         }
 
-        // Network: GetIfTable byte deltas, exclude software loopback (ifType 24)
-        let mut rx = f32::NAN;
-        let mut tx = f32::NAN;
-        unsafe {
-            if self.if_buf_size == 0 {
-                GetIfTable(std::ptr::null_mut(), &mut self.if_buf_size, 0);
-            }
-            if self.if_buf_size > 0 {
-                let mut size;
-                loop {
-                    self.net_buf.resize(self.if_buf_size as usize, 0);
-                    size = self.if_buf_size;
-                    let tbl = self.net_buf.as_mut_ptr() as *mut MIB_IFTABLE;
-                    let st = GetIfTable(tbl, &mut size, 0);
-                    if st == ERROR_INSUFFICIENT_BUFFER {
-                        // table grew (adapter plugged in): grow and retry once
-                        self.if_buf_size = size.max(self.if_buf_size + 4096);
-                        continue;
-                    }
-                    if st != 0 {
-                        break;
-                    }
-                    self.if_buf_size = size.max(4096);
-                    let n = (*tbl).dwNumEntries as usize;
-                    let rows = (*tbl).table.as_ptr();
-                    let mut din_sum = 0u64;
-                    let mut dout_sum = 0u64;
-                    let mut any_known = false;
-                    self.scratch_if.clear();
-                    for i in 0..n {
-                        let row = rows.add(i);
-                        if (*row).dwType == 24 {
-                            continue;
-                        }
-                        let idx = (*row).dwIndex;
-                        let cur = ((*row).dwInOctets, (*row).dwOutOctets);
-                        if let Some(&(pin, pout)) = self.prev_if.get(&idx) {
-                            // 32-bit wrapping difference: exact even across wrap (#73)
-                            din_sum += (cur.0).wrapping_sub(pin) as u64;
-                            dout_sum += (cur.1).wrapping_sub(pout) as u64;
-                            any_known = true;
-                        }
-                        self.scratch_if.insert(idx, cur);
-                    }
-                    // swap in the fresh map (vanished interfaces drop out);
-                    // both maps keep their allocations across ticks
-                    std::mem::swap(&mut self.prev_if, &mut self.scratch_if);
-                    if any_known {
-                        rx = din_sum as f32;
-                        tx = dout_sum as f32;
-                    }
-                    self.net_init = true;
-                    break;
-                }
-            }
-        }
+        // Per-physical-disk telemetry (Argus-adapted)
+        self.last_disks = self.disk_tracker.sample();
+
+        // Per-adapter 64-bit network telemetry via GetIfTable2 (Argus-adapted)
+        let (rx, tx, nics) = self.net_tracker.sample();
+        self.last_nics = nics;
         self.last_rx = rx;
         self.last_tx = tx;
-        self.net_ok = self.net_init;
+        self.net_ok = !self.last_nics.is_empty() || rx.is_finite();
         Self::push(
             &mut self.net,
             if rx.is_finite() && tx.is_finite() { rx + tx } else { f32::NAN },
         );
 
-        // CPU clock: CallNtPowerInformation(ProcessorInformation). Known caveat:
-        // some systems report CurrentMhz == base clock regardless of load; we
-        // display the API value as-is (brief #68 accepts this for phase 1).
+        // CPU clock: CallNtPowerInformation(ProcessorInformation) — also record per-core MHz
         unsafe {
             let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
             let cnt = cores.min(64);
@@ -499,33 +571,34 @@ impl Monitor {
             let st = CallNtPowerInformation(11, std::ptr::null(), 0, buf.as_mut_ptr() as *mut c_void, (buf.len() * 4) as u32);
             if st == 0 && cnt > 0 {
                 let mut sum = 0u64;
+                self.core_freqs_mhz.clear();
                 for i in 0..cnt {
-                    sum += buf[i * 6 + 2] as u64; // CurrentMhz
+                    let mhz = buf[i * 6 + 2];
+                    sum += mhz as u64;
+                    self.core_freqs_mhz.push(mhz as f32);
                 }
                 self.freq_mhz = sum as f32 / cnt as f32;
             }
         }
 
-        // PawnIO sensor (phase 2): temperature / package power / effective freq
+        // PawnIO sensor: temperature / package power / effective freq / core VID
         if SENSOR_ON.load(Ordering::Relaxed) {
             let mut g = SENSOR.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rt) = g.as_mut() {
-                // PL1 refresh at ~5s cadence (mode switches change it)
+                self.tjmax_c = rt.tjmax as f32;
                 if self.pdh_ticks % 5 == 0 {
                     PL1_W.store(rt.pl1_watts().unwrap_or(f32::NAN), Ordering::Relaxed);
                 }
                 match rt.sample() {
-                    Ok((tc, pw, ef)) => {
+                    Ok((tc, pw, ef, vid)) => {
                         if self.sensor_fails != 0 || !self.temp_c.is_finite() {
-                            eprintln!("[sensor] first reading: temp={tc:.1}C power={pw:.2}W eff={ef:.0}MHz");
-                        }
-                        if self.eff_mhz.is_nan() && ef.is_finite() {
-                            eprintln!("[sensor] first effective freq: {ef:.0}MHz");
+                            eprintln!("[sensor] first reading: temp={tc:.1}C power={pw:.2}W eff={ef:.0}MHz vid={vid:.3}V");
                         }
                         self.sensor_fails = 0;
                         self.temp_c = tc;
                         self.power_w = pw;
                         self.eff_mhz = ef;
+                        self.core_vid_v = vid;
                     }
                     Err(()) => {
                         self.sensor_fails += 1;
@@ -538,11 +611,12 @@ impl Monitor {
                             self.temp_c = f32::NAN;
                             self.power_w = f32::NAN;
                             self.eff_mhz = f32::NAN;
+                            self.core_vid_v = f32::NAN;
                             eprintln!("[sensor] read failures exceeded limit, auto-disabled");
                             SENSOR_EVENTS
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .push("\u{4f20}\u{611f}\u{5668}\u{8bfb}\u{53d6}\u{8fde}\u{7eed}\u{5931}\u{8d25}\u{ff0c}\u{5df2}\u{505c}\u{7528}".into());
+                                .push("传感器读取连续失败，已停用".into());
                         }
                     }
                 }
@@ -551,8 +625,64 @@ impl Monitor {
             self.temp_c = f32::NAN;
             self.power_w = f32::NAN;
             self.eff_mhz = f32::NAN;
+            self.core_vid_v = f32::NAN;
+            self.tjmax_c = f32::NAN;
             PL1_W.store(f32::NAN, Ordering::Relaxed);
+            if self.pawnio_present.is_none() || self.tick_count % 30 == 0 {
+                self.pawnio_present = Some(crate::telemetry::sensors::probe_pawnio_driver_present());
+            }
         }
+        self.sensor_hist.push(self.temp_c, self.power_w);
+
+        // Supplemental GPU extra (2s cadence) & native battery IOCTL (5s cadence)
+        if self.tick_count % 2 == 0 {
+            self.last_gpu_extra = crate::telemetry::gpu::sample_gpu_extra();
+        }
+        if self.tick_count % 5 == 0 {
+            self.last_batt = crate::telemetry::battery::sample_battery();
+            if let Some(w) = self.last_batt.watts() {
+                // Filter EC single-tick power spikes (e.g. -60W/+38W transient glitches
+                // when AC state transitions or SMBus returns garbage): require plausible
+                // laptop range (-50..=105 W) and 2-sample continuity (delta <= 20 W).
+                if (-50.0..=105.0).contains(&w) {
+                    if let Some(prev) = self.last_batt_w {
+                        if (w - prev).abs() <= 20.0 {
+                            self.batt_min_w = Some(self.batt_min_w.map_or(w, |m| m.min(w)));
+                            self.batt_max_w = Some(self.batt_max_w.map_or(w, |m| m.max(w)));
+                        }
+                    }
+                    self.last_batt_w = Some(w);
+                }
+            }
+        }
+        // Optional low-overhead CSV sensor recorder reusing current tick values.
+        if crate::telemetry::recorder::is_enabled() {
+            let ts_epoch_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let batt_pct = match (self.last_batt.remaining_mwh, self.last_batt.full_mwh) {
+                (Some(r), Some(f)) if f > 0 => Some(((r as f64 / f as f64) * 100.0).round().clamp(0.0, 100.0) as u8),
+                _ => None,
+            };
+            let sample = crate::telemetry::recorder::SensorSample {
+                ts_epoch_s,
+                cpu_pct: self.cpu.back().copied().filter(|v| v.is_finite()).unwrap_or(0.0),
+                cpu_temp_c: self.temp_c.is_finite().then_some(self.temp_c),
+                cpu_pkg_w: self.power_w.is_finite().then_some(self.power_w),
+                mem_pct: self.mem.back().copied().filter(|v| v.is_finite()).unwrap_or(0.0),
+                gpu_pct: self.gpu.back().copied().filter(|v| v.is_finite()).unwrap_or(0.0),
+                gpu_temp_c: self.last_gpu_extra.temp_c,
+                gpu_power_w: self.last_gpu_extra.power_w,
+                batt_pct,
+                batt_w: self.last_batt.watts(),
+                batt_temp_c: self.last_batt.temp_c,
+                net_rx_bps: if self.last_rx.is_finite() { self.last_rx.max(0.0) as u64 } else { 0 },
+                net_tx_bps: if self.last_tx.is_finite() { self.last_tx.max(0.0) as u64 } else { 0 },
+            };
+            crate::telemetry::recorder::record_sample(&sample);
+        }
+        self.tick_count = self.tick_count.wrapping_add(1);
     }
 
     /// GPU utilization, task-manager semantics: sum instances per engine type,
@@ -656,14 +786,51 @@ impl Monitor {
         ((best_v as f32).clamp(0.0, 100.0), best_t)
     }
     fn view(&self) -> MonState {
+        use crate::telemetry::sensors::PawnIoStatus;
+        let sensor_on = SENSOR_ON.load(Ordering::Relaxed);
+        let sensor_err = SENSOR_ERR.load(Ordering::Relaxed);
+        let pawnio_status = if sensor_on {
+            PawnIoStatus::Active
+        } else if sensor_err {
+            PawnIoStatus::Error
+        } else if self.pawnio_present.unwrap_or(false) {
+            PawnIoStatus::NeedsAuth
+        } else {
+            PawnIoStatus::NotInstalled
+        };
+        let cpu_freq_ghz = if sensor_on && self.eff_mhz.is_finite() {
+            self.eff_mhz / 1000.0
+        } else if self.freq_mhz.is_finite() {
+            self.freq_mhz / 1000.0
+        } else {
+            f32::NAN
+        };
         MonState {
+            sample_ts: self.sample_ts.iter().copied().collect(),
             cpu: self.cpu.iter().copied().collect(),
             mem: self.mem.iter().copied().collect(),
             rw: self.rw.iter().copied().collect(),
             net: self.net.iter().copied().collect(),
             gpu: self.gpu.iter().copied().collect(),
             cores: CORE_LOADS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect(),
+            core_freqs_mhz: self.core_freqs_mhz.clone(),
             core_kinds: core_kinds(),
+            cpu_freq_ghz,
+            cpu_power_w: self.power_w,
+            mem_used_bytes: self.mem_used,
+            mem_total_bytes: self.mem_total,
+            mem_commit_bytes: self.mem_commit,
+            mem_commit_limit_bytes: self.mem_commit_limit,
+            p_core_avg_ghz: avg_core_ghz(&self.core_freqs_mhz, core_kinds(), b'P'),
+            e_core_avg_ghz: avg_core_ghz(&self.core_freqs_mhz, core_kinds(), b'E'),
+            batt_min_w: self.batt_min_w,
+            batt_max_w: self.batt_max_w,
+            disks: self.last_disks.clone(),
+            nics: self.last_nics.clone(),
+            thermal_power: self.sensor_hist.summary(self.core_vid_v, self.tjmax_c, PL1_W.load(Ordering::Relaxed)),
+            pawnio_status,
+            gpu_extra: self.last_gpu_extra.clone(),
+            batt: self.last_batt.clone(),
             self_cpu: SELF_CPU.load(Ordering::Relaxed),
             self_mem_mb: SELF_MEM.load(Ordering::Relaxed),
             sample_secs: SAMPLE_SECS.load(Ordering::Relaxed),
@@ -672,9 +839,9 @@ impl Monitor {
             batt_hist: crate::history::battery_series(),
             disk_act: self.act.back().copied().unwrap_or(f32::NAN),
             temp_c: self.temp_c,
-            sensor_state: if SENSOR_ON.load(Ordering::Relaxed) {
+            sensor_state: if sensor_on {
                 1
-            } else if SENSOR_ERR.load(Ordering::Relaxed) {
+            } else if sensor_err {
                 2
             } else {
                 0
@@ -682,10 +849,30 @@ impl Monitor {
             cards: self.cards(),
         }
     }
+}
+
+fn avg_core_ghz(freqs_mhz: &[f32], kinds: &[u8], target: u8) -> Option<f32> {
+    let mut sum = 0.0f64;
+    let mut n = 0usize;
+    for (i, &mhz) in freqs_mhz.iter().enumerate() {
+        if kinds.get(i).copied() == Some(target) && mhz.is_finite() && mhz > 0.0 {
+            sum += mhz as f64;
+            n += 1;
+        }
+    }
+    if n > 0 {
+        Some((sum / n as f64 / 1000.0) as f32)
+    } else {
+        None
+    }
+}
+
+impl Monitor {
 
     /// Preformat the monitor-card display strings once per sampler tick so
     /// the UI thread does no per-frame number formatting.
     fn cards(&self) -> MonCards {
+        use crate::telemetry::scale::{adaptive_rate_ymax, fmt_rate, split_rate};
         const GB: f64 = 1_073_741_824.0;
         let last = |v: &VecDeque<f32>| v.back().copied().unwrap_or(f32::NAN);
         let avg = |v: &VecDeque<f32>| {
@@ -693,109 +880,79 @@ impl Monitor {
             let n = v.iter().filter(|x| x.is_finite()).count();
             if n == 0 { f32::NAN } else { s / n as f32 }
         };
-        let rate_split = |bps: f32| -> (String, &'static str) {
-            let b = bps as f64;
-            if !b.is_finite() || b < 0.0 {
-                ("\u{2026}".to_string(), "")
-            } else if b < 1_048_576.0 {
-                (format!("{:.0}", b / 1024.0), "KB/s")
-            } else if b < GB {
-                (format!("{:.1}", b / 1_048_576.0), "MB/s")
-            } else {
-                (format!("{:.2}", b / GB), "GB/s")
-            }
-        };
-        let rate_short = |bps: f32| -> String {
-            let b = bps as f64;
-            if !b.is_finite() || b < 0.0 {
-                "\u{2026}".to_string()
-            } else if b >= GB {
-                format!("{:.1}G", b / GB)
-            } else if b >= 1_048_576.0 {
-                format!("{:.1}M", b / 1_048_576.0)
-            } else if b >= 1024.0 {
-                format!("{:.0}K", b / 1024.0)
-            } else {
-                format!("{:.0}B", b)
-            }
-        };
-        let adaptive_ymax = |series: &VecDeque<f32>, floor: f32| -> f32 {
-            let max = series.iter().filter(|v| v.is_finite()).fold(0.0f32, |a, b| a.max(*b));
-            if !(max > 0.0) {
-                return floor;
-            }
-            let mut mag = floor;
-            while max > mag * 10.0 {
-                mag *= 10.0;
-            }
-            for m in [1.0f32, 2.0, 5.0, 10.0] {
-                if max <= mag * m {
-                    return mag * m;
-                }
-            }
-            mag * 10.0
-        };
-        let unavailable = "\u{4e0d}\u{53ef}\u{7528}"; // 不可用
-        let ellipsis = "\u{2026}";
+        let unavailable = "不可用";
+        let dash = "—";
 
         let cpu_last = last(&self.cpu);
-        let cpu_big = if cpu_last.is_finite() { format!("{:.0}", cpu_last) } else { ellipsis.to_string() };
+        let cpu_big = if cpu_last.is_finite() { format!("{:.0}", cpu_last) } else { dash.to_string() };
         let cpu_sub = if SENSOR_ON.load(Ordering::Relaxed) {
-            let g = if self.eff_mhz.is_finite() { format!("{:.1}", self.eff_mhz / 1000.0) } else { "\u{2013}".to_string() };
-            let tc = if self.temp_c.is_finite() { format!("{:.0}", self.temp_c) } else { "\u{2013}".to_string() };
-            let pw = if self.power_w.is_finite() { format!("{:.0}", self.power_w) } else { "\u{2013}".to_string() };
-            format!("{}GHz\u{b7}{}\u{2103}\u{b7}{}W", g, tc, pw)
+            let g = if self.eff_mhz.is_finite() {
+                format!("{:.2} GHz", self.eff_mhz / 1000.0)
+            } else if self.freq_mhz.is_finite() {
+                format!("{:.2} GHz", self.freq_mhz / 1000.0)
+            } else {
+                dash.to_string()
+            };
+            let tc = if self.temp_c.is_finite() { format!("{:.0} °C", self.temp_c) } else { "— °C".to_string() };
+            let pw = if self.power_w.is_finite() { format!("{:.0} W", self.power_w) } else { "— W".to_string() };
+            format!("{g} · {tc} · {pw}")
         } else {
             let a = avg(&self.cpu);
-            let mut s = if a.is_finite() { format!("\u{5747}\u{503c} {:.0}%", a) } else { "\u{5747}\u{503c} \u{2026}".to_string() };
+            let mut parts = Vec::new();
             if self.freq_mhz.is_finite() {
-                s.push_str(&format!(" \u{b7} {:.1} GHz", self.freq_mhz / 1000.0));
+                parts.push(format!("{:.2} GHz", self.freq_mhz / 1000.0));
+            } else if a.is_finite() {
+                parts.push(format!("均值 {:.0}%", a));
             }
-            s
+            parts.push("— °C".into());
+            parts.push("— W".into());
+            parts.join(" · ")
         };
 
         let (mem_big, mem_sub) = if self.mem_total > 0 {
             (
                 format!("{:.1}/{:.1}", self.mem_used as f64 / GB, self.mem_total as f64 / GB),
-                format!("\u{5360}\u{7528} {:.0}%", self.mem_used as f64 / self.mem_total as f64 * 100.0),
+                format!("占用 {:.0}%", self.mem_used as f64 / self.mem_total as f64 * 100.0),
             )
         } else {
-            (ellipsis.to_string(), String::new())
+            (dash.to_string(), String::new())
         };
 
-        let disk_ymax = adaptive_ymax(&self.rw, 1_048_576.0);
-        let (disk_big, disk_unit) = rate_split(last(&self.rw));
+        let rw_slice: Vec<f32> = self.rw.iter().copied().collect();
+        let disk_ymax = adaptive_rate_ymax(&rw_slice, 1_048_576.0);
+        let (disk_big, disk_unit) = split_rate(last(&self.rw));
         let act = last(&self.act);
         let disk_sub = if !self.disk_ok {
             unavailable.to_string()
         } else if act.is_finite() {
-            format!("\u{6d3b}\u{52a8} {:.0}%", act)
+            format!("活动 {:.0}%", act)
         } else {
-            ellipsis.to_string()
+            dash.to_string()
         };
 
-        let net_ymax = adaptive_ymax(&self.net, 1024.0);
-        let (net_big, net_unit) = rate_split(last(&self.net));
+        let net_slice: Vec<f32> = self.net.iter().copied().collect();
+        let net_ymax = adaptive_rate_ymax(&net_slice, 100.0 * 1024.0);
+        let (net_big, net_unit) = split_rate(last(&self.net));
         let net_sub = if !self.net_ok {
             unavailable.to_string()
         } else if self.last_rx.is_finite() && self.last_tx.is_finite() {
-            format!("\u{6536} {} \u{b7} \u{53d1} {}", rate_short(self.last_rx), rate_short(self.last_tx))
+            format!("收 {}  发 {}", fmt_rate(self.last_rx), fmt_rate(self.last_tx))
         } else {
-            ellipsis.to_string()
+            dash.to_string()
         };
 
         let gpu_last = last(&self.gpu);
-        let gpu_big = if self.gpu_ok && gpu_last.is_finite() { format!("{:.0}", gpu_last) } else { ellipsis.to_string() };
+        let gpu_big = if self.gpu_ok && gpu_last.is_finite() { format!("{:.0}", gpu_last) } else { dash.to_string() };
         let gpu_sub = if !self.gpu_ok {
             unavailable.to_string()
         } else if gpu_last.is_finite() {
             if self.gpu_type.is_empty() {
-                "\u{5360}\u{7528}\u{6700}\u{9ad8}\u{ff1a}\u{2013}".to_string()
+                "引擎 —".to_string()
             } else {
-                format!("\u{5360}\u{7528}\u{6700}\u{9ad8}\u{ff1a}{}", self.gpu_type)
+                format!("{}", self.gpu_type)
             }
         } else {
-            ellipsis.to_string()
+            dash.to_string()
         };
 
         MonCards {
@@ -1062,6 +1219,7 @@ pub fn sensor_start() -> Result<String, String> {
     eprintln!("[sensor] runtime ready: tjmax={} energy_unit={:?}", rt.tjmax, rt.energy_unit);
     *g = Some(rt);
     SENSOR_ON.store(true, Ordering::Relaxed);
+    crate::settings::set_bool("sensor_enabled", true);
     Ok("\u{6e29}\u{5ea6}/\u{529f}\u{8017}\u{4f20}\u{611f}\u{5668}\u{5df2}\u{542f}\u{7528}".into())
 }
 
@@ -1173,9 +1331,10 @@ impl SensorRuntime {
     }
 
     /// One sample: package temp (hottest-core fallback), RAPL package power
-    /// (differential across ticks), effective frequency (APERF/MPERF sampled
-    /// on a pinned core: per-CPU counters must be diffed on the same CPU).
-    fn sample(&mut self) -> Result<(f32, f32, f32), ()> {
+    /// (differential across ticks), effective frequency (APERF/MPERF), and
+    /// Intel core VID (IA32_PERF_STATUS 0x198).
+    fn sample(&mut self) -> Result<(f32, f32, f32, f32), ()> {
+        const MSR_PERF_STATUS: u64 = 0x198;
         let temp = self
             .read(MSR_PKG_THERM)
             .ok()
@@ -1203,11 +1362,16 @@ impl SensorRuntime {
         }
 
         let eff = self.freq_sample().unwrap_or(f32::NAN);
+        let vid = self
+            .read(MSR_PERF_STATUS)
+            .ok()
+            .and_then(crate::telemetry::sensors::decode_intel_core_vid)
+            .unwrap_or(f32::NAN);
 
         if temp.is_nan() && power.is_nan() && eff.is_nan() {
             Err(())
         } else {
-            Ok((temp, power, eff))
+            Ok((temp, power, eff, vid))
         }
     }
 

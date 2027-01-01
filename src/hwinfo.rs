@@ -14,18 +14,27 @@ pub struct HwInfo {
     pub disks: Vec<(String, String)>, // (model, spec)
     pub gpu: String,
     pub gpu_spec: String,
+    pub display: String,
+    pub display_spec: String,
+    pub board: String,
+    pub board_spec: String,
+    pub audio: String,
+    pub audio_spec: String,
     pub wifi: String,
     pub wifi_spec: String,
     pub eth: String,
     pub eth_spec: String,
     pub machine: String,
     pub bios: String,
+    pub serial: String,
     pub ready: bool,
 }
 
 #[derive(Clone, Default)]
 pub struct BattInfo {
     pub model: String,
+    pub manufacturer: String,
+    pub hardware_id: String,
     pub full_mwh: Option<u32>,
     pub design_mwh: Option<u32>,
     pub cycles: Option<u32>,
@@ -33,12 +42,15 @@ pub struct BattInfo {
 
 static HW: Mutex<HwInfo> = Mutex::new(HwInfo {
     cpu: String::new(), cpu_spec: String::new(), mem_model: String::new(), mem_spec: String::new(),
-    disks: Vec::new(), gpu: String::new(), gpu_spec: String::new(), wifi: String::new(),
-    wifi_spec: String::new(), eth: String::new(), eth_spec: String::new(), machine: String::new(),
-    bios: String::new(), ready: false,
+    disks: Vec::new(), gpu: String::new(), gpu_spec: String::new(), display: String::new(),
+    display_spec: String::new(), board: String::new(), board_spec: String::new(), audio: String::new(),
+    audio_spec: String::new(), wifi: String::new(), wifi_spec: String::new(), eth: String::new(),
+    eth_spec: String::new(), machine: String::new(), bios: String::new(), serial: String::new(),
+    ready: false,
 });
 static BATT: Mutex<BattInfo> = Mutex::new(BattInfo {
-    model: String::new(), full_mwh: None, design_mwh: None, cycles: None,
+    model: String::new(), manufacturer: String::new(), hardware_id: String::new(),
+    full_mwh: None, design_mwh: None, cycles: None,
 });
 
 pub fn hw() -> HwInfo {
@@ -85,6 +97,23 @@ fn parse(s: &str) -> HwInfo {
             }
             "gpu" => h.gpu = v,
             "gpu_spec" => h.gpu_spec = v.replace("driver ", "驱动 "),
+            "display" => h.display = v,
+            "display_spec" => h.display_spec = v.replace('x', " × ").replace(" @ ", " · "),
+            "board" => h.board = v,
+            "board_spec" => h.board_spec = v,
+            "audio" => h.audio = v,
+            "audio_spec" => {
+                h.audio_spec = if let Some((mfr, rest)) = v.split_once(" / ") {
+                    let n = rest.trim_end_matches(" devices").trim();
+                    if mfr.is_empty() {
+                        format!("共 {n} 个音频设备")
+                    } else {
+                        format!("{mfr} · 共 {n} 个音频设备")
+                    }
+                } else {
+                    v
+                };
+            }
             "wifi" => h.wifi = v,
             "wifi_spec" => h.wifi_spec = v,
             "eth" => h.eth = v,
@@ -95,6 +124,7 @@ fn parse(s: &str) -> HwInfo {
             },
             "machine" => h.machine = v,
             "bios" => h.bios = v,
+            "serial" => h.serial = v,
             _ => {}
         }
     }
@@ -119,9 +149,46 @@ Get-CimInstance Win32_DiskDrive|ForEach-Object{
   $sz=[math]::Round($_.Size/1GB)
   "disk=$($_.Model.Trim())|$sz GB"
 }
-Get-CimInstance Win32_VideoController|Where-Object{$_.Name -notmatch 'Virtual'}|ForEach-Object{
+$vcs=@(Get-CimInstance Win32_VideoController|Where-Object{$_.Name -notmatch 'Virtual'})
+$vcs|ForEach-Object{
   "gpu=$($_.Name.Trim())"
   "gpu_spec=driver $($_.DriverVersion)"
+}
+function Decode-WmiStr($arr){
+  if(-not $arr){return ''}
+  -join ($arr|Where-Object{$_ -gt 0}|ForEach-Object{[char]$_})
+}
+$mons=@(Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID)
+$mon=$mons|Where-Object{$_.Active}|Select-Object -First 1
+if(-not $mon){$mon=$mons|Select-Object -First 1}
+if($mon){
+  $uf=(Decode-WmiStr $mon.UserFriendlyName).Trim()
+  if(-not $uf){
+    $mf=(Decode-WmiStr $mon.ManufacturerName).Trim()
+    $pc=(Decode-WmiStr $mon.ProductCodeID).Trim()
+    $uf="$mf$pc".Trim()
+  }
+  if($uf){"display=$uf"}
+}
+$mode=$vcs|Where-Object{$_.CurrentHorizontalResolution -gt 0}|Select-Object -First 1
+if($mode){
+  $w=$mode.CurrentHorizontalResolution;$h=$mode.CurrentVerticalResolution;$hz=$mode.CurrentRefreshRate
+  if($hz -and $hz -gt 0){"display_spec=$($w)x$($h) @ $($hz) Hz"}else{"display_spec=$($w)x$($h)"}
+}
+$bb=Get-CimInstance Win32_BaseBoard|Select-Object -First 1
+if($bb){
+  $bn=("$($bb.Manufacturer) $($bb.Product)").Trim()
+  if($bn){"board=$bn"}
+  $bv=("$($bb.Version)").Trim()
+  if($bv -and $bv -notmatch '^(Default string|To Be Filled By O\.E\.M\.|None)$'){"board_spec=$bv"}
+}
+$snds=@(Get-CimInstance Win32_SoundDevice|Where-Object{$_.Status -eq 'OK' -and $_.Name})
+if($snds.Count -gt 0){
+  $snd=$snds|Where-Object{$_.Name -match 'Realtek|Conexant|Dolby|High Definition Audio'}|Select-Object -First 1
+  if(-not $snd){$snd=$snds|Select-Object -First 1}
+  "audio=$($snd.Name.Trim())"
+  $sm=("$($snd.Manufacturer)").Trim()
+  if($snds.Count -gt 1){"audio_spec=$sm / $($snds.Count) devices"}elseif($sm){"audio_spec=$sm"}
 }
 $w=Get-CimInstance Win32_NetworkAdapter|Where-Object{$_.PhysicalAdapter -and $_.Name -match 'Wi-Fi|Wireless'}|Select-Object -First 1
 if($w){"wifi=$($w.Name.Trim())";"wifi_spec=WLAN"}
@@ -131,6 +198,8 @@ $cs=Get-CimInstance Win32_ComputerSystem
 "machine=$($cs.SystemFamily) ($($cs.Model))"
 $b=Get-CimInstance Win32_BIOS
 "bios=$($b.SMBIOSBIOSVersion)"
+$sn=("$($b.SerialNumber)").Trim()
+if($sn -and $sn -notmatch '^(Default string|To Be Filled By O\.E\.M\.|0|None|System Serial Number)$'){"serial=$sn"}
 "#;
 
 /// Kick off the one-shot inventory (background thread). Cache first.
@@ -182,6 +251,28 @@ if((-not $design -or $design -le 0) -or (-not $full -or $full -le 0)){
     Remove-Item $tmp -Force -ErrorAction SilentlyContinue
   }
 }
+$mfr=''; $hwid=''
+if($dw){
+  if($dw.ManufactureName -and "$($dw.ManufactureName)".Trim()){$mfr="$($dw.ManufactureName)".Trim()}
+  if($dw.UniqueID -and "$($dw.UniqueID)".Trim()){$hwid="$($dw.UniqueID)".Trim()}
+  elseif($dw.SerialNumber -and "$($dw.SerialNumber)".Trim()){$hwid="$($dw.SerialNumber)".Trim()}
+}
+if(-not $mfr -or -not $hwid){
+  $lbs=@(Get-CimInstance -Namespace root\wmi -ClassName Lenovo_BatteryInformation)
+  foreach($lb in $lbs){
+    $cs="$($lb.CurrentSetting)"
+    if($cs -match '^BAT0\s+BatMaker\s*,\s*(.+)$'){
+      $val=$Matches[1].Trim()
+      if(-not $mfr -and $val -and $val -notmatch '^(000\d|X+S+Y+|None)$'){$mfr=$val}
+    }
+    if($cs -match '^BAT0\s+HwId\s*,\s*(.+)$'){
+      $val=$Matches[1].Trim()
+      if(-not $hwid -and $val -and $val -notmatch '^(000\d|X+S+Y+|None)$'){$hwid=$val}
+    }
+  }
+}
+"manufacturer=$mfr"
+"hardware_id=$hwid"
 "full=$full"
 "cycles=$cycles"
 "design=$design"
@@ -196,6 +287,8 @@ pub fn refresh_battery() {
         let v = v.trim();
         match k {
             "model" => b.model = v.to_string(),
+            "manufacturer" => b.manufacturer = v.to_string(),
+            "hardware_id" => b.hardware_id = v.to_string(),
             "full" => b.full_mwh = v.parse().ok().filter(|&x| x > 0),
             "cycles" => b.cycles = v.parse().ok(),
             "design" => b.design_mwh = v.parse().ok().filter(|&x| x > 0),

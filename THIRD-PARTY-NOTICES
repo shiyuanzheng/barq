@@ -1,0 +1,52 @@
+# THIRD-PARTY-NOTICES
+
+Barq is licensed under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later).
+See `LICENSE` in the repository root for the full license text.
+
+---
+
+## 1. Adapted / Ported Files from Argus
+
+- **Upstream Repository**: https://github.com/Ray-lea/Argus
+- **Upstream License**: AGPL-3.0-or-later
+- **Upstream Commit**: `71c9b3f3629536c971ca74f35474febe82596bb8` (2026-12-31)
+- **Scope**: Hardware telemetry sampling/sensor decoding logic and the chart rendering core (`charts.rs`, `charts/geometry.rs`, `motion.rs`). Argus process/service/startup/history/plugin modules and `argus-view-logic` were NOT copied.
+
+| Barq Target File | Argus Source File(s) | Adaptation Summary | Date |
+| :--- | :--- | :--- | :--- |
+| `src/barq/charts.rs` | `src-gpui/src/frontend/charts.rs`, `src-gpui/src/frontend/charts/geometry.rs`, `src-gpui/src/frontend/motion.rs` | Ported Fritsch-Carlson monotone cubic spline (`Slope`, `curve_tangents`), `Cubic` + exact de Casteljau time-window clipping, geometry cache (`geometry_key`), `round_ceiling`/`nice_max` scale tiers, and display-lag `Clock` for Barq's `gpui-kit 1.2.0` canvas renderer. | 2026-12-31 |
+| `src/telemetry/cpu.rs` | `crates/argus-core/src/hardware/cpu.rs`, `crates/argus-core/src/hardware/cpu/caches.rs` | Adapted CPUID vendor/family/model/stepping/microcode/instruction-set and cache topology queries using Barq's hand-written Win32 FFI. | 2026-12-31 |
+| `src/telemetry/sensors.rs` | `crates/argus-core/src/hardware/sensors.rs`, `crates/argus-core/src/hardware/sensors/energy.rs`, `crates/argus-core/src/hardware/kernel_sensors.rs` | Adapted PawnIO driver presence/authorization status check, Intel MSR core VID/package power/temperature decoding, and 60s thermal/power history ring for Barq's `pawnio-rs` runtime. | 2026-12-31 |
+| `src/telemetry/memory.rs` | `crates/argus-core/src/hardware/memory.rs` | Adapted SMBIOS Type 17 (`GetSystemFirmwareTable`) parsing for real memory type (LPDDR5/DDR5/etc.), speed (MT/s), slot count, and manufacturer via hand-written FFI. | 2026-12-31 |
+| `src/telemetry/disk.rs` | `crates/argus-core/src/hardware/disk.rs`, `crates/argus-core/src/hardware/disk/discovery.rs`, `crates/argus-core/src/hardware/disk/volumes.rs`, `crates/argus-core/src/hardware/disk_details/{io,nvme,ata}.rs` | Adapted per-physical-disk enumeration, volume capacity mapping, per-disk PDH read/write/active rate sampling, and NVMe/ATA SMART temperature & health queries via hand-written FFI. | 2026-12-31 |
+| `src/telemetry/net.rs` | `crates/argus-core/src/hardware/net.rs` | Adapted 64-bit `GetIfTable2` per-adapter enumeration and Rx/Tx throughput sampling separating WLAN, Tailscale, FlClash/Wintun, and Ethernet interfaces. | 2026-12-31 |
+| `src/telemetry/gpu.rs` | `crates/argus-core/src/hardware/gpu.rs`, `crates/argus-core/src/hardware/gpu/metadata.rs`, `crates/argus-core/src/hardware/vendor_gpu/{igcl,nvml}.rs` | Adapted GPU adapter metadata, dedicated/shared memory reporting, and optional vendor power probing alongside Barq's crash-safe per-instance PDH engine utilization sampler. | 2026-12-31 |
+| `src/telemetry/battery.rs` | `crates/argus-core/src/hardware/battery.rs` | Adapted native `IOCTL_BATTERY_QUERY_INFORMATION` / `IOCTL_BATTERY_QUERY_STATUS` capacity, health, cycle count, and charge/discharge rate queries while preserving ThinkBook EnergyDrv charge limit integration. | 2026-12-31 |
+| `src/telemetry/scale.rs` | `crates/argus-core/src/units.rs` (design reference) | Adaptive discrete Y-axis ceiling tiers and human-readable rate/byte formatting for disk and network charts. | 2026-12-31 |
+
+---
+
+## 1b. Architectural & Protocol References from ThinkBook Toolkit
+
+- **Upstream Repository**: https://github.com/lhzlhz419/ThinkBookToolkit
+- **Upstream License**: Mozilla Public License 2.0 (MPL-2.0)
+- **Upstream Commit**: `30ed0a1` (v1.1.2)
+- **Scope**: Clean-room Rust implementation in Barq referencing public Windows / Lenovo protocol concepts and UX workflows (zero C# source files copied; AGPL-3.0-or-later and MPL-2.0 remain cleanly separated).
+
+| Barq Target File | ThinkBook Toolkit Reference File(s) | Reference Summary | Date |
+| :--- | :--- | :--- | :--- |
+| `src/display.rs` | `Services/DisplayService.cs`, `Services/EyeCareService.cs`, `Services/HotkeyService.cs` | Referenced Win32 `EnumDisplaySettingsW`/`ChangeDisplaySettingsExW` refresh-rate switching, `SetDeviceGammaRamp` color-temperature eye-care curve, and refresh-rate hotkey workflow. | 2027-01-01 |
+| `src/driver_catalog.rs` | `Services/LenovoDriverService.cs` | Referenced Lenovo public driver catalog XML URL format (`download.lenovo.com/catalog/{MTM}_Win11.xml`) and package metadata/SHA-256 verification workflow. | 2027-01-01 |
+| `src/telemetry/recorder.rs`, `src/barq/osd.rs` | `Services/SensorRecordService.cs`, `Views/OsdWindow.xaml.cs` | Referenced selectable OSD metric items and daily CSV sensor recording workflow. | 2027-01-01 |
+| `src/telemetry/battery.rs` | `Services/BatteryService.cs` | Referenced Lenovo `EnergyDrv` battery extended information structure (temperature, manufacture date, first-use date) and battery min/max power tracking. | 2027-01-01 |
+
+---
+
+## 2. Third-Party Crate & Binary Dependencies
+
+| Component | Version | License | Notes |
+| :--- | :--- | :--- | :--- |
+| `gpui-kit` (and transitive GPUI crates) | `1.2.0` | Apache-2.0 | UI framework and native Windows DirectX rendering |
+| `pawnio-rs` | `0.1.0` | MIT OR Apache-2.0 | Rust interface to PawnIO kernel driver |
+| `IntelMSR.bin` (PawnIO module) | bundled / cached | LGPL-2.1 | Official PawnIO Intel MSR signed module |
+| `raw-window-handle` | `0.6` | MIT OR Apache-2.0 OR Zlib | Interop handle for native Win32/Mica window styling |

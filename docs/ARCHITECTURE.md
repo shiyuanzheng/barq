@@ -28,7 +28,7 @@ UI 与 daemon 通过命名管道 `\\.\pipe\barq-hw-daemon-v1` 通信：管道 AC
 
 ## 遥测与图表
 
-采样与渲染解耦：daemon/UI 以 1s 采样，图表按显示刷新率帧间插值连续滚动。遥测与图表渲染核心改编自 [Argus](https://github.com/Ray-lea/Argus)（AGPL-3.0-or-later），登记见 `THIRD-PARTY-NOTICES`；ThinkBook Toolkit（MPL-2.0）仅作功能思路参考，Rust clean-room 重写。
+采样与渲染解耦：daemon/UI 以 1s 采样，图表按显示刷新率帧间插值连续滚动，采样不阻塞界面。
 
 ## 数据与隐私
 

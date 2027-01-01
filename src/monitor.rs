@@ -13,7 +13,7 @@ use pawnio::intel_msr::{
 use pawnio::PawnIoModule;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -22,10 +22,7 @@ static CORES: OnceLock<usize> = OnceLock::new();
 
 // Scratch channels written by the sampler tick, drained by view().
 static CORE_LOADS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
-static SELF_CPU: AtomicF32 = AtomicF32::new(f32::NAN);
-static SELF_MEM: AtomicF32 = AtomicF32::new(f32::NAN);
 static SAMPLE_SECS: AtomicF32 = AtomicF32::new(1.0);
-static SAMPLE_NOTE: AtomicU8 = AtomicU8::new(0);
 static GPU_DED_MB: AtomicF32 = AtomicF32::new(f32::NAN);
 
 /// Minimal atomic f32 (bit-pattern in AtomicU32; relaxed sampler use only).
@@ -36,26 +33,9 @@ impl AtomicF32 {
     pub fn store(&self, v: f32, o: Ordering) { self.0.store(v.to_bits(), o) }
 }
 
-/// Called by the sampler thread each tick: publish self footprint + cadence.
-pub fn publish_meta(self_cpu: f32, self_mem: f32, secs: f32, note: u8) {
-    SELF_CPU.store(self_cpu, Ordering::Relaxed);
-    SELF_MEM.store(self_mem, Ordering::Relaxed);
+/// Called by the sampler thread to publish current sample cadence in seconds.
+pub fn publish_sample_secs(secs: f32) {
     SAMPLE_SECS.store(secs, Ordering::Relaxed);
-    SAMPLE_NOTE.store(note, Ordering::Relaxed);
-}
-
-/// Cadence-only update for the hidden branch (keeps last self readings).
-pub fn publish_meta_last(secs: f32, note: u8) {
-    SAMPLE_SECS.store(secs, Ordering::Relaxed);
-    SAMPLE_NOTE.store(note, Ordering::Relaxed);
-}
-
-fn note_str(v: u8) -> &'static str {
-    match v {
-        1 => "窗口隐藏",
-        2 => "已暂停",
-        _ => "窗口可见",
-    }
 }
 
 /// P/E classification via CPUID leaf 0x1A (Intel hybrid). Enumerates logical
@@ -132,8 +112,6 @@ pub struct MonState {
     pub gpu: Vec<f32>,
     /// Per-logical-core utilization (PDH Processor Information), NaN when absent.
     pub cores: Vec<f32>,
-    /// Per-logical-core frequency in MHz (CallNtPowerInformation).
-    pub core_freqs_mhz: Vec<f32>,
     /// 'P' / 'E' / '?' per logical core (CPUID core-type probe).
     pub core_kinds: &'static [u8],
     /// Live CPU frequency in GHz (effective when sensor active, else OS reported).
@@ -164,12 +142,8 @@ pub struct MonState {
     pub gpu_extra: crate::telemetry::gpu::GpuExtra,
     /// Native Windows IOCTL battery telemetry.
     pub batt: crate::telemetry::battery::BatteryTelemetry,
-    /// Self footprint: process CPU% (whole machine) and working set MB.
-    pub self_cpu: f32,
-    pub self_mem_mb: f32,
-    /// Current sampler interval in seconds and why (shown in the status bar).
+    /// Current sampler interval in seconds.
     pub sample_secs: f32,
-    pub sample_note: &'static str,
     /// GPU dedicated memory usage in MB (NAN when counters unavailable).
     pub gpu_ded_mb: f32,
     /// Battery percent history (slow ring, ~1/min) for the 24h trend.
@@ -215,7 +189,6 @@ impl Default for MonState {
             net_tx: Vec::new(),
             gpu: Vec::new(),
             cores: Vec::new(),
-            core_freqs_mhz: Vec::new(),
             core_kinds: &[],
             cpu_freq_ghz: f32::NAN,
             cpu_power_w: f32::NAN,
@@ -233,10 +206,7 @@ impl Default for MonState {
             pawnio_status: crate::telemetry::sensors::PawnIoStatus::NotInstalled,
             gpu_extra: crate::telemetry::gpu::GpuExtra::default(),
             batt: crate::telemetry::battery::BatteryTelemetry::default(),
-            self_cpu: f32::NAN,
-            self_mem_mb: f32::NAN,
             sample_secs: 1.0,
-            sample_note: "窗口可见",
             gpu_ded_mb: f32::NAN,
             batt_hist: Vec::new(),
             disk_act: f32::NAN,
@@ -815,7 +785,6 @@ impl Monitor {
             net_tx: self.net_tx.iter().copied().collect(),
             gpu: self.gpu.iter().copied().collect(),
             cores: CORE_LOADS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect(),
-            core_freqs_mhz: self.core_freqs_mhz.clone(),
             core_kinds: core_kinds(),
             cpu_freq_ghz,
             cpu_power_w: self.power_w,
@@ -833,10 +802,7 @@ impl Monitor {
             pawnio_status,
             gpu_extra: self.last_gpu_extra.clone(),
             batt: self.last_batt.clone(),
-            self_cpu: SELF_CPU.load(Ordering::Relaxed),
-            self_mem_mb: SELF_MEM.load(Ordering::Relaxed),
             sample_secs: SAMPLE_SECS.load(Ordering::Relaxed),
-            sample_note: note_str(SAMPLE_NOTE.load(Ordering::Relaxed)),
             gpu_ded_mb: GPU_DED_MB.load(Ordering::Relaxed),
             batt_hist: crate::history::battery_series(),
             disk_act: self.act.back().copied().unwrap_or(f32::NAN),

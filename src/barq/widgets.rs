@@ -1293,11 +1293,3 @@ pub fn checkbox(
         })
         .on_click(on_click)
 }
-
-/// Cached numeric X-axis labels retained for callers that still reference it.
-#[allow(dead_code)]
-pub fn chart_x_label(i: usize) -> SharedString {
-    static LABELS: std::sync::OnceLock<Vec<SharedString>> = std::sync::OnceLock::new();
-    let v = LABELS.get_or_init(|| (0..256).map(|n| SharedString::from(n.to_string())).collect());
-    v.get(i).cloned().unwrap_or_else(|| SharedString::from(i.to_string()))
-}

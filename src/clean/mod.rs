@@ -40,25 +40,6 @@ pub struct DiskUsage {
     pub free: u64,
 }
 
-impl DiskUsage {
-    pub fn used(&self) -> u64 {
-        self.total.saturating_sub(self.free)
-    }
-
-    pub fn ratio(&self) -> f32 {
-        if self.total == 0 {
-            0.0
-        } else {
-            (self.used() as f64 / self.total as f64).clamp(0.0, 1.0) as f32
-        }
-    }
-
-    pub fn is_low(&self) -> bool {
-        const THIRTY_GIB: u64 = 30 * 1024 * 1024 * 1024;
-        self.free < THIRTY_GIB || (self.total > 0 && self.used() as f64 / self.total as f64 > 0.85)
-    }
-}
-
 pub fn disks() -> Vec<DiskUsage> {
     crate::ffi::fixed_drives()
         .into_iter()

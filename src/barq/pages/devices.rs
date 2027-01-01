@@ -121,7 +121,8 @@ pub fn page(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(tok::text())
                                 .child("屏幕刷新率"),
-                        ),
+                        )
+                        .child(keycap("Fn+R")),
                 )
                 .child(
                     div()
@@ -142,7 +143,7 @@ pub fn page(
                 .child(hz_row)
                 .child(btn(
                     "dev-fnr-test",
-                    "轮换刷新率 (Alt+Shift+R)",
+                    "轮换刷新率 (Fn+R)",
                     false,
                     disp.supported_hz.len() >= 2 && !hz_pending,
                     cx.listener(move |_, _, _, cx| {
@@ -168,7 +169,7 @@ pub fn page(
                         .text_size(px(fs::META))
                         .line_height(px(lh::META))
                         .text_color(tok::muted())
-                        .child("轮换档位 · 全局热键 Alt+Shift+R（不改分辨率/DPI）"),
+                        .child("轮换档位 · 与系统 Fn+R 轮换同步（不改分辨率/DPI）"),
                 )
                 .child(div().flex_shrink_0().child(pool_row)),
         );
@@ -182,17 +183,17 @@ pub fn page(
 
     let sl_k_dec = slow.clone();
     let sl_k_inc = slow.clone();
-    let k_clamped = custom_k.clamp(2700, 6000);
+    let k_clamped = custom_k.clamp(3400, 6000);
     let mut slider_bar = div()
         .flex_1()
         .min_w(px(180.))
         .h(px(24.))
         .flex()
         .items_center()
-        .gap(px(3.));
-    let active_step = ((k_clamped.saturating_sub(2700) + 150) / 300).min(11);
-    for step_idx in 0..=11u32 {
-        let k = 2700 + step_idx * 300;
+        .gap(px(2.));
+    let active_step = ((k_clamped.saturating_sub(3400) + 50) / 100).min(26);
+    for step_idx in 0..=26u32 {
+        let k = 3400 + step_idx * 100;
         let filled = step_idx <= active_step;
         let is_thumb = step_idx == active_step;
         let sl = slow.clone();
@@ -233,9 +234,9 @@ pub fn page(
                     "dev-eyek-dec",
                     "−100K",
                     false,
-                    !eye_pending && k_clamped > 2700,
+                    !eye_pending && k_clamped > 3400,
                     cx.listener(move |_, _, _, cx| {
-                        let next = k_clamped.saturating_sub(100).max(2700);
+                        let next = k_clamped.saturating_sub(100).max(3400);
                         actions::set_eyecare(EyeCareMode::Custom, Some(next), &sl_k_dec);
                         cx.notify();
                     }),
@@ -262,7 +263,7 @@ pub fn page(
                 .text_size(px(fs::META))
                 .line_height(px(lh::META))
                 .text_color(tok::faint())
-                .child("2700K（暖黄）")
+                .child("3400K（暖黄）")
                 .child(format!("当前 {k_clamped}K（点击刻度条或 ±100K 微调）"))
                 .child("6000K（自然白）"),
         );
@@ -335,11 +336,11 @@ pub fn page(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(220.))
+                        .min_w(px(120.))
                         .text_size(px(fs::META))
                         .line_height(px(lh::META))
                         .text_color(tok::muted())
-                        .child("生效时段（原生 Win32 Gamma 表，切回标准即恢复出厂值）"),
+                        .child("生效时段"),
                 )
                 .child(
                     div().flex_shrink_0().child(seg(
@@ -353,13 +354,6 @@ pub fn page(
                         },
                     )),
                 ),
-        )
-        .child(
-            div()
-                .text_size(px(fs::META))
-                .line_height(px(lh::META))
-                .text_color(tok::faint())
-                .child("通过系统 Gamma 调节色温，不改动色彩空间。"),
         );
 
     // 3. ThinkBook Hardware Controls (moved from Hardware Info -> 设备控制)

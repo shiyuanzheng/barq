@@ -1,4 +1,4 @@
-//! Network diagnostics (6 PCManager-style checks + auto-repair status), repair, speed test, auto-recovery monitor.
+//! Network diagnostics (6 connectivity & security checks + auto-repair status), repair, speed test, auto-recovery monitor.
 use std::ffi::c_void;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -220,68 +220,129 @@ fn gateway() -> Option<String> {
     Some(format!("{}.{}.{}.{}", n & 0xFF, (n >> 8) & 0xFF, (n >> 16) & 0xFF, (n >> 24) & 0xFF))
 }
 
-/// One diagnostic check: (name, detail, ok)
+/// Single diagnostic step (`0..=6`): `(name, detail, ok)`.
+pub fn diag_step(step: usize) -> (&'static str, String, bool) {
+    match step {
+        // 0. network hardware: any Up physical adapter
+        0 => {
+            let ps = "Get-NetAdapter | Where-Object {$_.Status -eq 'Up' -and $_.Virtual -eq $false} | Select-Object -First 1 -ExpandProperty Name";
+            let name = cmd("powershell", &["-NoProfile", "-Command", ps])
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            let hw_ok = !name.is_empty();
+            (
+                "网络硬件",
+                if hw_ok { format!("{name} 正常") } else { "未发现在线物理网卡".into() },
+                hw_ok,
+            )
+        }
+        // 1. router: ping gateway
+        1 => {
+            let gw = gateway();
+            let (r_detail, r_ok) = match &gw {
+                Some(g) => {
+                    let ok = ping(g);
+                    (format!("网关 {g} {}", if ok { "可达" } else { "不可达" }), ok)
+                }
+                None => ("未获取到默认网关".to_string(), false),
+            };
+            ("路由器", r_detail, r_ok)
+        }
+        // 2. IP address: not APIPA / missing
+        2 => {
+            let text = cmd("ipconfig", &[])
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            let has_v4 = text.lines().any(|l| l.contains("IPv4") && l.contains(':'));
+            let apipa = text.contains("169.254.");
+            let ip_ok = has_v4 && !apipa;
+            (
+                "IP地址",
+                if ip_ok {
+                    "IPv4 地址正常".into()
+                } else if apipa {
+                    "IP 为 169.254.x（DHCP 失败）".into()
+                } else {
+                    "未获取到 IPv4 地址".into()
+                },
+                ip_ok,
+            )
+        }
+        // 3. hosts safety: only public-IP mappings are suspicious; normal intranet
+        //    mappings (10.x / 192.168.x / 172.16-31.x / 100.64-127.x RFC 6598) are excluded (#9-21, P1-7)
+        3 => {
+            let hosts = std::fs::read_to_string(r"C:\Windows\System32\drivers\etc\hosts").unwrap_or_default();
+            let suspicious = hosts
+                .lines()
+                .filter(|l| {
+                    let t = l.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        return false;
+                    }
+                    let ip = t.split_whitespace().next().unwrap_or("");
+                    if ip.starts_with("127.") || ip == "::1" || ip == "0.0.0.0" {
+                        return false;
+                    }
+                    if is_intranet_ipv4(ip) {
+                        return false;
+                    }
+                    if ip.starts_with("fe80:") || ip.starts_with("fc") || ip.starts_with("fd") {
+                        return false;
+                    }
+                    true
+                })
+                .count();
+            (
+                "本地配置安全",
+                if suspicious == 0 {
+                    "hosts 文件未见异常".into()
+                } else {
+                    format!("hosts 有 {suspicious} 条可疑映射")
+                },
+                suspicious == 0,
+            )
+        }
+        // 4. proxy
+        4 => {
+            let proxy = proxy_enabled();
+            (
+                "网络代理",
+                if proxy {
+                    "已配置系统代理（如非本人设置请检查）".into()
+                } else {
+                    "未启用系统代理".into()
+                },
+                !proxy,
+            )
+        }
+        // 5. internet reachability
+        5 => {
+            let net_ok = PUBLIC_PROBES.iter().any(|ip| ping(ip));
+            (
+                "上网流畅度",
+                if net_ok { "外网连通正常".into() } else { "无法访问外网".into() },
+                net_ok,
+            )
+        }
+        // 6. auto-repair status: existing UI channel for the manual-intervention
+        //    hint when auto repair gave up (#9-3c)
+        6 => {
+            let (detail, ok) = if REPAIR_STALLED.load(Ordering::Relaxed) {
+                (monitor_notice().to_string(), false)
+            } else if monitor_on() {
+                ("自动断网监测运行中".into(), true)
+            } else {
+                ("自动断网监测未开启".into(), true)
+            };
+            ("自动修复", detail, ok)
+        }
+        _ => ("未知项", "无效诊断步骤".into(), false),
+    }
+}
+
+/// Full diagnostic check sequence: (name, detail, ok)
 pub fn diag() -> Vec<(&'static str, String, bool)> {
-    let mut res = Vec::new();
-
-    // 1. network hardware: any Up physical adapter
-    let ps = "Get-NetAdapter | Where-Object {$_.Status -eq 'Up' -and $_.Virtual -eq $false} | Select-Object -First 1 -ExpandProperty Name";
-    let name = cmd("powershell", &["-NoProfile", "-Command", ps])
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    let hw_ok = !name.is_empty();
-    res.push(("网络硬件", if hw_ok { format!("{name} 正常") } else { "未发现在线物理网卡".into() }, hw_ok));
-
-    // 2. router: ping gateway
-    let gw = gateway();
-    let (r_detail, r_ok) = match &gw {
-        Some(g) => { let ok = ping(g); (format!("网关 {g} {}", if ok { "可达" } else { "不可达" }), ok) }
-        None => ("未获取到默认网关".to_string(), false),
-    };
-    res.push(("路由器", r_detail, r_ok));
-
-    // 3. IP address: not APIPA / missing
-    let text = cmd("ipconfig", &[])
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    let has_v4 = text.lines().any(|l| l.contains("IPv4") && l.contains(':'));
-    let apipa = text.contains("169.254.");
-    let ip_ok = has_v4 && !apipa;
-    res.push(("IP地址", if ip_ok { "IPv4 地址正常".into() } else if apipa { "IP 为 169.254.x（DHCP 失败）".into() } else { "未获取到 IPv4 地址".into() }, ip_ok));
-
-    // 4. hosts safety: only public-IP mappings are suspicious; normal intranet
-    //    mappings (10.x / 192.168.x / 172.16-31.x / 100.64-127.x RFC 6598) are excluded (#9-21, P1-7)
-    let hosts = std::fs::read_to_string(r"C:\Windows\System32\drivers\etc\hosts").unwrap_or_default();
-    let suspicious = hosts.lines().filter(|l| {
-        let t = l.trim();
-        if t.is_empty() || t.starts_with('#') { return false; }
-        let ip = t.split_whitespace().next().unwrap_or("");
-        if ip.starts_with("127.") || ip == "::1" || ip == "0.0.0.0" { return false; }
-        if is_intranet_ipv4(ip) { return false; }
-        if ip.starts_with("fe80:") || ip.starts_with("fc") || ip.starts_with("fd") { return false; }
-        true
-    }).count();
-    res.push(("本地配置安全", if suspicious == 0 { "hosts 文件未见异常".into() } else { format!("hosts 有 {suspicious} 条可疑映射") }, suspicious == 0));
-
-    // 5. proxy
-    let proxy = proxy_enabled();
-    res.push(("网络代理", if proxy { "已配置系统代理（如非本人设置请检查）".into() } else { "未启用系统代理".into() }, !proxy));
-
-    // 6. internet reachability
-    let net_ok = PUBLIC_PROBES.iter().any(|ip| ping(ip));
-    res.push(("上网流畅度", if net_ok { "外网连通正常".into() } else { "无法访问外网".into() }, net_ok));
-
-    // 7. auto-repair status: existing UI channel for the manual-intervention
-    //    hint when auto repair gave up (#9-3c)
-    let (detail, ok) = if REPAIR_STALLED.load(Ordering::Relaxed) {
-        (monitor_notice().to_string(), false)
-    } else if monitor_on() {
-        ("自动断网监测运行中".into(), true)
-    } else {
-        ("自动断网监测未开启".into(), true)
-    };
-    res.push(("自动修复", detail, ok));
-    res
+    (0..=6).map(diag_step).collect()
 }
 
 fn proxy_enabled() -> bool {

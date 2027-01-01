@@ -77,14 +77,3 @@ pub fn sample() -> (f32, f32) {
     }
     (cpu, ws)
 }
-
-/// Process uptime string "6d 04:12" / "04:12" from a fixed start instant.
-pub fn uptime(start: Instant) -> String {
-    let s = start.elapsed().as_secs();
-    let (d, h, m) = (s / 86400, (s / 3600) % 24, (s / 60) % 60);
-    if d > 0 {
-        format!("{d}d {h:02}:{m:02}")
-    } else {
-        format!("{h:02}:{m:02}")
-    }
-}

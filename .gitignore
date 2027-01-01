@@ -2,5 +2,8 @@
 
 barq-log.txt
 target/
+.learnings/
 docs/test-evidence-*/
+docs/*-evidence/
+docs/Runtime-backup-*.xml
 

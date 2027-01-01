@@ -590,7 +590,7 @@ fn palette_actions() -> Vec<PaletteAction> {
         },
         PaletteAction { label: "打开清理", group: "页面", run: |_, _| { tray::PAGE.store(CLEAN, Ordering::Relaxed); } },
         PaletteAction { label: "打开设置", group: "页面", run: |_, _| { tray::PAGE.store(SETTINGS, Ordering::Relaxed); } },
-        PaletteAction { label: "轮换屏幕刷新率 (Alt+Shift+R)", group: "显示", run: |_, l| actions::cycle_display_hz(l) },
+        PaletteAction { label: "轮换屏幕刷新率 (Fn+R)", group: "显示", run: |_, l| actions::cycle_display_hz(l) },
         PaletteAction {
             label: "切换系统浅色 / 深色模式",
             group: "外观",

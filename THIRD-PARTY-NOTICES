@@ -37,7 +37,7 @@ See `LICENSE` in the repository root for the full license text.
 | :--- | :--- | :--- | :--- |
 | `src/display.rs` | `Services/DisplayService.cs`, `Services/EyeCareService.cs`, `Services/HotkeyService.cs` | Referenced Win32 `EnumDisplaySettingsW`/`ChangeDisplaySettingsExW` refresh-rate switching, `SetDeviceGammaRamp` color-temperature eye-care curve, and refresh-rate hotkey workflow. | 2027-01-01 |
 | `src/driver_catalog.rs` | `Services/LenovoDriverService.cs` | Referenced Lenovo public driver catalog XML URL format (`download.lenovo.com/catalog/{MTM}_Win11.xml`) and package metadata/SHA-256 verification workflow. | 2027-01-01 |
-| `src/telemetry/recorder.rs`, `src/barq/osd.rs` | `Services/SensorRecordService.cs`, `Views/OsdWindow.xaml.cs` | Referenced selectable OSD metric items and daily CSV sensor recording workflow. | 2027-01-01 |
+| `src/telemetry/recorder.rs`, `src/barq/osd_state.rs` | `Services/SensorRecordService.cs`, `Views/OsdWindow.xaml.cs` | Referenced selectable OSD metric items and daily CSV sensor recording workflow. | 2027-01-01 |
 | `src/telemetry/battery.rs` | `Services/BatteryService.cs` | Referenced Lenovo `EnergyDrv` battery extended information structure (temperature, manufacture date, first-use date) and battery min/max power tracking. | 2027-01-01 |
 
 ---

@@ -470,15 +470,36 @@ pub fn start_diag(slow: &Arc<Mutex<Slow>>) {
             return;
         }
         g.diag_running = true;
+        g.diag = Some(Vec::with_capacity(7));
+        g.diag_active_step = Some(0);
     }
     tray::PAGE.store(tray::pages::NETWORK, Ordering::Relaxed);
     events::log(Level::Info, SRC_UI, "net diag started");
     let s2 = slow.clone();
     std::thread::spawn(move || {
-        let r = net::diag();
-        let fails = r.iter().filter(|(_, _, ok)| !ok).count();
+        let mut fails = 0usize;
+        for step in 0..=6 {
+            {
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                g.diag_active_step = Some(step);
+            }
+            tray::wake_ui();
+            let item = net::diag_step(step);
+            if !item.2 {
+                fails += 1;
+            }
+            {
+                let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut list) = g.diag {
+                    list.push(item);
+                } else {
+                    g.diag = Some(vec![item]);
+                }
+            }
+            tray::wake_ui();
+        }
         let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
-        g.diag = Some(r);
+        g.diag_active_step = None;
         g.diag_running = false;
         events::log(
             if fails == 0 { Level::Ok } else { Level::Warn },

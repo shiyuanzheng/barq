@@ -2,7 +2,7 @@
 allow(non_snake_case)]
 //! Hardware monitoring: CPU% (GetSystemTimes differential), memory
 //! (GlobalMemoryStatusEx), disk rate/activity (PDH English counters), network
-//! throughput (GetIfTable byte deltas, loopback excluded), GPU engine
+//! throughput (GetIfTable2 64-bit byte deltas via telemetry::net), GPU engine
 //! utilization (PDH multi-instance array, task-manager grouping: sum per
 //! engine type, max across types), CPU clock (CallNtPowerInformation).
 //! One sample() per 1s tick from the sampler thread; UI reads snapshot() only.
@@ -11,7 +11,7 @@ use pawnio::intel_msr::{
     decode_intel_pkg_temp, decode_rapl_energy_unit, decode_rapl_watts, decode_tjmax,
 };
 use pawnio::PawnIoModule;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -127,6 +127,8 @@ pub struct MonState {
     pub mem: Vec<f32>,
     pub rw: Vec<f32>,
     pub net: Vec<f32>,
+    pub net_rx: Vec<f32>,
+    pub net_tx: Vec<f32>,
     pub gpu: Vec<f32>,
     /// Per-logical-core utilization (PDH Processor Information), NaN when absent.
     pub cores: Vec<f32>,
@@ -209,6 +211,8 @@ impl Default for MonState {
             mem: Vec::new(),
             rw: Vec::new(),
             net: Vec::new(),
+            net_rx: Vec::new(),
+            net_tx: Vec::new(),
             gpu: Vec::new(),
             cores: Vec::new(),
             core_freqs_mhz: Vec::new(),
@@ -250,6 +254,8 @@ struct Monitor {
     rw: VecDeque<f32>,
     act: VecDeque<f32>,
     net: VecDeque<f32>,
+    net_rx: VecDeque<f32>,
+    net_tx: VecDeque<f32>,
     gpu: VecDeque<f32>,
     mem_used: u64,
     mem_total: u64,
@@ -287,14 +293,9 @@ struct Monitor {
     gpu_mem_counters: Vec<usize>,
     gpu_mem_ok: bool,
     gpu_mem_tried: bool,
-    net_buf: Vec<u8>,
     pdh_ok: bool,
     pdh_failed: bool,
     pdh_ticks: u32,
-    prev_if: HashMap<u32, (u32, u32)>,
-    net_init: bool,
-    if_buf_size: u32,
-    scratch_if: HashMap<u32, (u32, u32)>,
     core_freqs_mhz: Vec<f32>,
     core_vid_v: f32,
     tjmax_c: f32,
@@ -318,6 +319,8 @@ impl Monitor {
             rw: VecDeque::new(),
             act: VecDeque::new(),
             net: VecDeque::new(),
+            net_rx: VecDeque::new(),
+            net_tx: VecDeque::new(),
             gpu: VecDeque::new(),
             mem_used: 0,
             mem_total: 0,
@@ -355,14 +358,9 @@ impl Monitor {
             gpu_mem_counters: Vec::new(),
             gpu_mem_ok: false,
             gpu_mem_tried: false,
-            net_buf: Vec::new(),
             pdh_ok: false,
             pdh_failed: false,
             pdh_ticks: 0,
-            prev_if: HashMap::new(),
-            net_init: false,
-            if_buf_size: 0,
-            scratch_if: HashMap::new(),
             core_freqs_mhz: Vec::new(),
             core_vid_v: f32::NAN,
             tjmax_c: f32::NAN,
@@ -561,6 +559,14 @@ impl Monitor {
         Self::push(
             &mut self.net,
             if rx.is_finite() && tx.is_finite() { rx + tx } else { f32::NAN },
+        );
+        Self::push(
+            &mut self.net_rx,
+            if rx.is_finite() { rx.max(0.0) } else { f32::NAN },
+        );
+        Self::push(
+            &mut self.net_tx,
+            if tx.is_finite() { tx.max(0.0) } else { f32::NAN },
         );
 
         // CPU clock: CallNtPowerInformation(ProcessorInformation) — also record per-core MHz
@@ -805,6 +811,8 @@ impl Monitor {
             mem: self.mem.iter().copied().collect(),
             rw: self.rw.iter().copied().collect(),
             net: self.net.iter().copied().collect(),
+            net_rx: self.net_rx.iter().copied().collect(),
+            net_tx: self.net_tx.iter().copied().collect(),
             gpu: self.gpu.iter().copied().collect(),
             cores: CORE_LOADS.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect(),
             core_freqs_mhz: self.core_freqs_mhz.clone(),
@@ -1034,41 +1042,6 @@ struct PDH_FMT_COUNTERVALUE {
 
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-
-#[repr(C)]
-struct MIB_IFROW {
-    name: [u16; 256],
-    dwIndex: u32,
-    dwType: u32,
-    dwMtu: u32,
-    dwSpeed: u32,
-    dwPhysAddrLen: u32,
-    bPhysAddr: [u8; 8],
-    dwAdminStatus: u32,
-    dwOperStatus: u32,
-    dwLastChange: u32,
-    dwInOctets: u32,
-    dwInUcastPkts: u32,
-    dwInNUcastPkts: u32,
-    dwInDiscards: u32,
-    dwInErrors: u32,
-    dwInUnknownProtos: u32,
-    dwOutOctets: u32,
-    dwOutUcastPkts: u32,
-    dwOutNUcastPkts: u32,
-    dwOutDiscards: u32,
-    dwOutErrors: u32,
-    dwOutQLen: u32,
-    dwDescrLen: u32,
-    bDescr: [u8; 256],
-}
-
-#[repr(C)]
-struct MIB_IFTABLE {
-    dwNumEntries: u32,
-    table: [MIB_IFROW; 1],
-}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -1085,11 +1058,6 @@ extern "system" {
     fn PdhExpandWildCardPathW(datasource: *const u16, path: *const u16, list: *mut u16, size: *mut u32, flags: u32) -> u32;
     fn PdhRemoveCounter(counter: usize) -> u32;
     fn PdhCloseQuery(query: usize) -> u32;
-}
-
-#[link(name = "Iphlpapi")]
-extern "system" {
-    fn GetIfTable(table: *mut MIB_IFTABLE, size: *mut u32, order: i32) -> u32;
 }
 
 #[link(name = "powrprof")]

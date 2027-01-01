@@ -1,5 +1,5 @@
 //! Smart battery saver: applies a power plan + caps background CPU when on AC removal.
-//! Uses powercfg (built into Windows) so it keeps working without PCManager.
+//! Uses native Windows powercfg.
 use crate::ffi::{HANDLE, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW, wide};
 use std::process::Command;
 

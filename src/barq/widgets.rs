@@ -174,48 +174,6 @@ pub fn row_desc(
         .child(right)
 }
 
-pub fn action_row(
-    border_top: bool,
-    label: &str,
-    tip: Option<&str>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(SharedString::from(format!("arow-{label}")))
-        .min_w_0()
-        .flex()
-        .items_center()
-        .min_h(px(52.))
-        .gap(px(space::MD))
-        .px(px(space::LG))
-        .py(px(space::SM))
-        .border_b_1()
-        .border_color(tok::border())
-        .when(border_top, |d| d)
-        .cursor_pointer()
-        .hover(|s| s.bg(tok::wash_hover()))
-        .active(|s| s.bg(tok::wash_pressed()))
-        .focus_visible(|s| s.border_1().border_color(tok::focus_ring()))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .min_w_0()
-                .child(div().text_size(px(fs::BODY)).line_height(px(lh::BODY)).text_color(tok::text()).child(label.to_string()))
-                .when_some(tip, |d, t| {
-                    d.child(div().text_size(px(fs::META)).line_height(px(lh::META)).text_color(tok::faint()).truncate().child(t.to_string()))
-                }),
-        )
-        .child(div().flex_1())
-        .child(Icon::new(IconName::ChevronRight).size(px(16.)).text_color(tok::faint()))
-        .on_click(on_click)
-}
-
-pub fn info_row(border_top: bool, label: &str, val: &str) -> impl IntoElement {
-    row(border_top, label, None, row_val(val))
-}
-
 pub fn row_val(val: &str) -> impl IntoElement {
     div()
         .font(mono_font())
@@ -324,44 +282,6 @@ pub fn btn(
                 .line_height(px(lh::BTN_TEXT))
                 .child(label.to_string()),
         );
-    if enabled {
-        d.on_click(on_click).into_any_element()
-    } else {
-        d.into_any_element()
-    }
-}
-
-/// Unified danger-level action button (e.g. move to recycle bin, destructive clear).
-pub fn danger_btn(
-    id: impl Into<SharedString>,
-    label: &str,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> impl IntoElement {
-    let d = div()
-        .id(id.into())
-        .flex_shrink_0()
-        .h(px(h::CTRL))
-        .px(px(space::MD))
-        .rounded(px(radius::SM))
-        .text_size(px(fs::BODY))
-        .line_height(px(lh::BODY))
-        .font_weight(FontWeight::MEDIUM)
-        .flex()
-        .items_center()
-        .justify_center()
-        .whitespace_nowrap()
-        .when(enabled, |d| {
-            d.bg(tok::red())
-                .text_color(tok::on_danger())
-                .cursor_pointer()
-                .hover(|s| s.bg(tok::red().alpha(0.88)))
-                .active(|s| s.bg(tok::red().alpha(0.76)))
-        })
-        .when(!enabled, |d| {
-            d.bg(tok::disabled_fill()).text_color(tok::disabled_text())
-        })
-        .child(label.to_string());
     if enabled {
         d.on_click(on_click).into_any_element()
     } else {
@@ -497,105 +417,6 @@ pub fn ghost_icon_btn_tip(
         .child(Icon::new(icon).size(px(16.)).text_color(tok::muted()))
         .when(!label.is_empty(), |d| d.child(label.to_string()))
         .on_click(on_click)
-}
-
-/// refined-v2 radio row: selected = accent @14% wash + accent ring + dot;
-/// unselected = plain row with quiet ring. NEVER a saturated filled pill.
-pub fn pill(
-    id: impl Into<SharedString>,
-    label: &str,
-    selected: bool,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> impl IntoElement {
-    pill_desc(id, label, None, selected, enabled, on_click)
-}
-
-/// Radio row with an optional right-aligned one-line description.
-/// Single-layer selection: solid accent radio dot + accent tint wash, zero nested borders.
-pub fn pill_desc(
-    id: impl Into<SharedString>,
-    label: &str,
-    desc: Option<&str>,
-    selected: bool,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> impl IntoElement {
-    let radio = div()
-        .size(px(16.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .when(selected && enabled, |d| {
-            d.bg(tok::accent_fill())
-                .child(div().size(px(6.)).rounded_full().bg(tok::on_accent()))
-        })
-        .when(!selected || !enabled, |d| {
-            d.border_1().border_color(if enabled {
-                tok::faint()
-            } else {
-                tok::border2()
-            })
-        });
-    let d = div()
-        .id(id.into())
-        .min_w_0()
-        .flex()
-        .items_center()
-        .justify_start()
-        .gap(px(space::MD))
-        .h(px(38.))
-        .px(px(space::MD))
-        .rounded(px(radius::SM))
-        .bg(if selected && enabled {
-            tok::wash_selected()
-        } else {
-            tok::paper().alpha(0.0)
-        })
-        .text_size(px(fs::BODY))
-        .line_height(px(18.))
-        .text_color(if !enabled {
-            tok::disabled_text()
-        } else if selected {
-            tok::accent()
-        } else {
-            tok::text()
-        })
-        .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
-        .when(enabled, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.bg(if selected { tok::wash_selected() } else { tok::wash_hover() }))
-                .active(|s| s.bg(tok::wash_pressed()))
-        })
-        .focus_visible(|s| s.border_1().border_color(tok::focus_ring()))
-        .child(radio)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .h(px(lh::BODY))
-                .line_height(px(lh::BODY))
-                .child(label.to_string()),
-        )
-        .child(div().flex_1())
-        .when_some(desc, |d, t| {
-            d.child(
-                div()
-                    .text_size(px(fs::META))
-                    .line_height(px(lh::META))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(if selected && enabled { tok::muted() } else { tok::faint() })
-                    .truncate()
-                    .child(t.to_string()),
-            )
-        });
-    if enabled {
-        d.on_click(on_click).into_any_element()
-    } else {
-        d.into_any_element()
-    }
 }
 
 /// Unified single-select segmented control across the entire app.

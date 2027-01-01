@@ -109,7 +109,6 @@ pub fn spawn(snap: Arc<Mutex<Snapshot>>, slow: Arc<Mutex<Slow>>, drv: Option<ene
                 prev_mode = snap.lock().unwrap_or_else(|e| e.into_inner()).perf;
             }
             alerts(&snap, &mut mem_over_since, &mut temp_over_since, &mut mem_alerted, &mut temp_alerted, &mut batt_alerted);
-            super::overview::record_pl1(prev_mode, monitor::pl1_watts());
             tray::wake_ui();
             tick += 1;
             let target = Duration::from_secs_f32(interval);

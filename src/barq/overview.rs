@@ -21,9 +21,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Per-mode measured PL1 cache (watts). Filled from real MSR reads.
-static PL1_CACHE: Mutex<[f32; 4]> = Mutex::new([f32::NAN; 4]);
-
 fn mode_idx(m: &str) -> usize {
     match m {
         "saving" => 0,
@@ -36,25 +33,6 @@ fn mode_idx(m: &str) -> usize {
 /// Public mode index for flyout.
 pub fn mode_idx_pub(m: &str) -> usize {
     mode_idx(m)
-}
-
-pub fn record_pl1(mode: &str, watts: f32) {
-    if !watts.is_finite() {
-        return;
-    }
-    let i = mode_idx(mode);
-    if i < 3 {
-        PL1_CACHE.lock().unwrap_or_else(|e| e.into_inner())[i] = watts;
-    }
-}
-
-fn cached_pl1(mode: &str) -> f32 {
-    let i = mode_idx(mode);
-    if i < 3 {
-        PL1_CACHE.lock().unwrap_or_else(|e| e.into_inner())[i]
-    } else {
-        f32::NAN
-    }
 }
 
 pub fn charge_limit_label(charge: &str) -> Option<&'static str> {
@@ -365,6 +343,7 @@ fn telemetry_grid(
         badge: Option<(&'static str, Hsla)>,
         color: Hsla,
         series: Vec<f32>,
+        secondary_series: Option<Vec<f32>>,
         ymax: f32,
         warn: bool,
     }
@@ -401,6 +380,7 @@ fn telemetry_grid(
             badge: if cpu_warn { Some(("告警", tok::amber())) } else { None },
             color: if cpu_warn { tok::amber() } else { tok::metric_cpu() },
             series: m.cpu.clone(),
+            secondary_series: None,
             ymax: 100.0,
             warn: cpu_warn,
         },
@@ -417,6 +397,7 @@ fn telemetry_grid(
             badge: if mem_warn && !banner_shown { Some(("告警", tok::amber())) } else { None },
             color: if mem_warn { tok::amber() } else { tok::metric_mem() },
             series: m.mem.clone(),
+            secondary_series: None,
             ymax: 100.0,
             warn: mem_warn,
         },
@@ -433,6 +414,7 @@ fn telemetry_grid(
             badge: disk_badge,
             color: tok::metric_disk(),
             series: m.rw.clone(),
+            secondary_series: None,
             ymax: c.disk_ymax.max(1.0),
             warn: false,
         },
@@ -442,13 +424,21 @@ fn telemetry_grid(
             label: "网络",
             big: if c.net_big == "…" { "—".into() } else { c.net_big.clone() },
             unit: if c.net_big == "…" { "".into() } else { c.net_unit.clone() },
-            ctx: c.net_sub.clone(),
+            ctx: match (m.net_rx.last().copied(), m.net_tx.last().copied()) {
+                (Some(rx), Some(tx)) if rx.is_finite() && tx.is_finite() => format!(
+                    "收(实线) {} / 发(虚线) {}",
+                    crate::telemetry::scale::fmt_rate(rx),
+                    crate::telemetry::scale::fmt_rate(tx),
+                ),
+                _ => c.net_sub.clone(),
+            },
             ctx_color: None,
             note: "",
             scale: crate::telemetry::scale::fmt_rate_ceiling(c.net_ymax),
             badge: None,
             color: tok::metric_net(),
-            series: m.net.clone(),
+            series: m.net_rx.clone(),
+            secondary_series: Some(m.net_tx.clone()),
             ymax: c.net_ymax.max(1.0),
             warn: false,
         },
@@ -465,6 +455,7 @@ fn telemetry_grid(
             badge: None,
             color: tok::metric_gpu(),
             series: m.gpu.clone(),
+            secondary_series: None,
             ymax: 100.0,
             warn: false,
         },
@@ -481,6 +472,7 @@ fn telemetry_grid(
             badge: if snap.on_battery { Some(("电池", tok::amber())) } else { None },
             color: if snap.on_battery { tok::amber() } else { tok::metric_batt() },
             series: m.batt_hist.clone(),
+            secondary_series: None,
             ymax: 100.0,
             warn: false,
         },
@@ -661,14 +653,30 @@ fn telemetry_grid(
                         .min_h(px(54.))
                         .pt(px(2.))
                         .w_full()
-                        .child(charts::argus_sparkline(
-                            ts_series,
-                            0.0,
-                            card.ymax as f64,
-                            card.color,
-                            54.0,
-                            use_live,
-                        )),
+                        .child(if let Some(sec) = card.secondary_series {
+                            let sec_series = crate::monitor::zip_series(&m.sample_ts, &sec);
+                            charts::argus_dual_sparkline(
+                                ts_series,
+                                sec_series,
+                                0.0,
+                                card.ymax as f64,
+                                card.color,
+                                card.color.alpha(0.75),
+                                54.0,
+                                use_live,
+                            )
+                            .into_any_element()
+                        } else {
+                            charts::argus_sparkline(
+                                ts_series,
+                                0.0,
+                                card.ymax as f64,
+                                card.color,
+                                54.0,
+                                use_live,
+                            )
+                            .into_any_element()
+                        }),
                 )
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let mut g = slow3.lock().unwrap_or_else(|e| e.into_inner());

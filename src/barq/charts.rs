@@ -37,6 +37,7 @@ const CHART_LAG_INTERVALS: f64 = 1.15;
 /// Extra display lag slack in milliseconds matching Argus `motion.json` (`chartLagSlackMs`).
 const CHART_LAG_SLACK_MS: f64 = 40.0;
 /// Floating-point slack for `round_ceiling`, matching Argus `charts.rs`.
+#[cfg(test)]
 const EPSILON: f64 = 1e-9;
 /// Maximum cached series geometries before simple eviction.
 const MAX_GEOMETRY_CACHE: usize = 64;
@@ -118,10 +119,6 @@ impl ChartClock {
             self.pause = None;
         }
     }
-
-    pub fn moving(&self, now: Instant) -> bool {
-        self.enabled && self.pause.is_none() && self.latest > 0.0 && self.end(now) < self.latest
-    }
 }
 
 static GLOBAL_CLOCK: OnceLock<Mutex<ChartClock>> = OnceLock::new();
@@ -149,21 +146,10 @@ pub fn clock_end() -> f64 {
     g.end(Instant::now())
 }
 
-/// Current sampling interval in ms from the scroll clock.
-pub fn clock_interval_ms() -> f64 {
-    let g = clock_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    g.interval
-}
-
-/// Whether the scroll clock still has buffered motion to glide through.
-pub fn clock_moving() -> bool {
-    let g = clock_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    g.moving(Instant::now())
-}
-
 // ---------------- Scale tiers (from Argus charts.rs) ----------------
 
 /// The least whole number at or above `x`, at least 1; above ten, the least multiple of ten.
+#[cfg(test)]
 pub fn round_ceiling(x: f64) -> f64 {
     if x.is_nan() || x <= 1.0 {
         return 1.0;
@@ -177,6 +163,7 @@ pub fn round_ceiling(x: f64) -> f64 {
 }
 
 /// Clean decimal upper bound (1, 2, ..., 10, 20, ..., 100, 200, ...).
+#[cfg(test)]
 pub fn nice_max(value: f64) -> f64 {
     if !value.is_finite() || value <= 0.0 {
         return 1.0;
@@ -394,6 +381,100 @@ pub fn synthetic_series(values: &[f32], end_ms: f64, interval_ms: f64) -> Vec<(f
         .collect()
 }
 
+#[derive(Debug, PartialEq)]
+enum ProjectedRun {
+    Empty,
+    SingleDot(f32, f32),
+    Polyline(Vec<(f32, f32)>),
+}
+
+/// Pure time-window projection for one continuous cubic run.
+/// With `extend_left = false`, unsampled left regions remain blank (no fake flat lines),
+/// empty clips yield `Empty`, and a single finite sample yields `SingleDot`.
+#[allow(clippy::too_many_arguments)]
+fn project_run(
+    cubics: &[Cubic],
+    first_pt: (f64, f64),
+    win_start: f64,
+    win_end: f64,
+    x0: f64,
+    y0: f64,
+    w: f64,
+    pad_t: f64,
+    inner_h: f64,
+    ymin: f64,
+    ymax: f64,
+    extend_left: bool,
+) -> ProjectedRun {
+    let span = (win_end - win_start).max(1.0);
+    let v_scale = (ymax - ymin).max(f64::EPSILON);
+    let proj_x = |t: f64| x0 + ((t - win_start) / span) * w;
+    let proj_y = |v: f64| {
+        let norm = ((v - ymin) / v_scale).clamp(0.0, 1.0);
+        y0 + pad_t + inner_h * (1.0 - norm)
+    };
+
+    if cubics.is_empty() {
+        if first_pt.0 < win_start {
+            return ProjectedRun::Empty;
+        }
+        let px_ = proj_x(first_pt.0.min(win_end)) as f32;
+        let py_ = proj_y(first_pt.1) as f32;
+        return ProjectedRun::SingleDot(px_, py_);
+    }
+
+    // Clip cached time-space cubics to [win_start, win_end] via exact de Casteljau.
+    let mut clipped: Vec<Cubic> = Vec::new();
+    for cubic in cubics {
+        let a = cubic.0[0].0;
+        let b = cubic.0[3].0;
+        if b < win_start || a > win_end || b <= a {
+            continue;
+        }
+        let from = a.max(win_start);
+        let to = b.min(win_end);
+        if to <= from {
+            continue;
+        }
+        let piece = if from > a || to < b {
+            cubic.part((from - a) / (b - a), (to - a) / (b - a))
+        } else {
+            *cubic
+        };
+        clipped.push(piece);
+    }
+
+    if clipped.is_empty() {
+        return ProjectedRun::Empty;
+    }
+
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    if extend_left {
+        let first_vis_x = proj_x(clipped[0].0[0].0);
+        let first_vis_y = proj_y(clipped[0].0[0].1);
+        if first_vis_x > x0 + 0.5 {
+            pts.push((x0 as f32, first_vis_y as f32));
+        }
+    }
+
+    // Sample each clipped cubic with smooth adaptive subdivisions (6 steps/seg).
+    const SUBS: usize = 6;
+    for (ci, c) in clipped.iter().enumerate() {
+        let start_step = if ci == 0 { 0 } else { 1 };
+        for step in start_step..=SUBS {
+            let t = step as f64 / SUBS as f64;
+            let (ct, cv) = c.at(t);
+            pts.push((proj_x(ct) as f32, proj_y(cv) as f32));
+        }
+    }
+
+    if pts.len() < 2 {
+        ProjectedRun::Empty
+    } else {
+        ProjectedRun::Polyline(pts)
+    }
+}
+
 /// Paint one cached geometry into `bounds` for time window `[win_start, win_end]`.
 fn paint_series(
     window: &mut gpui_kit::Window,
@@ -413,89 +494,36 @@ fn paint_series(
     let y0 = bounds.origin.y.as_f32() as f64;
     let w = (bounds.size.width.as_f32() as f64).max(1.0);
     let h = (bounds.size.height.as_f32() as f64).max(1.0);
-    let span = (win_end - win_start).max(1.0);
     let pad_t = (stroke_px as f64 * 1.4).max(4.0);
     let pad_b = (min_bottom_lift_px as f64).max(stroke_px as f64 * 1.2);
     let inner_h = (h - pad_t - pad_b).max(1.0);
-    let v_scale = (ymax - ymin).max(f64::EPSILON);
-
-    let proj_x = |t: f64| x0 + ((t - win_start) / span) * w;
-    let proj_y = |v: f64| {
-        let norm = ((v - ymin) / v_scale).clamp(0.0, 1.0);
-        y0 + pad_t + inner_h * (1.0 - norm)
-    };
     let base_y = (y0 + h) as f32;
 
     for (cubics, first_pt) in &geom.runs {
-        let mut pts: Vec<(f32, f32)> = Vec::new();
-
-        if cubics.is_empty() {
-            // Single finite sample: draw a horizontal baseline across the chart so
-            // newly launched views and mini sparklines never look like empty gray boxes.
-            let py = proj_y(first_pt.1) as f32;
-            pts.push((x0 as f32, py));
-            pts.push(((x0 + w) as f32, py));
-        } else {
-            // Clip cached time-space cubics to [win_start, win_end] via exact de Casteljau.
-            let mut clipped: Vec<Cubic> = Vec::new();
-            for cubic in cubics {
-                let a = cubic.0[0].0;
-                let b = cubic.0[3].0;
-                if b < win_start || a > win_end || b <= a {
-                    continue;
-                }
-                let from = a.max(win_start);
-                let to = b.min(win_end);
-                if to <= from {
-                    continue;
-                }
-                let piece = if from > a || to < b {
-                    cubic.part((from - a) / (b - a), (to - a) / (b - a))
-                } else {
-                    *cubic
-                };
-                clipped.push(piece);
-            }
-
-            if clipped.is_empty() {
-                // If all samples are slightly ahead of win_end (first ~1s after startup
-                // while display lag fills), hold the earliest sample flat across the plot.
-                let py = proj_y(first_pt.1) as f32;
-                pts.push((x0 as f32, py));
-                pts.push(((x0 + w) as f32, py));
-            } else {
-                // Early-startup left extension: if history hasn't filled 60s yet,
-                // extend the first visible point cleanly to the left edge.
-                let first_vis_x = proj_x(clipped[0].0[0].0);
-                let first_vis_y = proj_y(clipped[0].0[0].1);
-                if first_vis_x > x0 + 0.5 {
-                    pts.push((x0 as f32, first_vis_y as f32));
-                }
-
-                // Sample each clipped cubic with smooth adaptive subdivisions (6 steps/seg).
-                const SUBS: usize = 6;
-                for (ci, c) in clipped.iter().enumerate() {
-                    let start_step = if ci == 0 { 0 } else { 1 };
-                    for step in start_step..=SUBS {
-                        let t = step as f64 / SUBS as f64;
-                        let (ct, cv) = c.at(t);
-                        pts.push((proj_x(ct) as f32, proj_y(cv) as f32));
+        let pts = match project_run(
+            cubics, *first_pt, win_start, win_end, x0, y0, w, pad_t, inner_h, ymin, ymax, false,
+        ) {
+            ProjectedRun::Empty => continue,
+            ProjectedRun::SingleDot(cx, cy) => {
+                let r = 2.2_f32;
+                let mut dot = PathBuilder::fill();
+                for i in 0..=16 {
+                    let a = (i as f32 / 16.0) * std::f32::consts::TAU;
+                    let p = point(px(cx + r * a.cos()), px(cy + r * a.sin()));
+                    if i == 0 {
+                        dot.move_to(p);
+                    } else {
+                        dot.line_to(p);
                     }
                 }
-
-                // If right edge hasn't reached x0 + w due to clock lag on the very first
-                // 2 ticks, extend the last point smoothly to the right edge.
-                if let Some(&(lx, ly)) = pts.last() {
-                    if (lx as f64) < x0 + w - 0.5 {
-                        pts.push(((x0 + w) as f32, ly));
-                    }
+                dot.close();
+                if let Ok(dp) = dot.build() {
+                    window.paint_path(dp, color);
                 }
+                continue;
             }
-        }
-
-        if pts.len() < 2 {
-            continue;
-        }
+            ProjectedRun::Polyline(pts) => pts,
+        };
 
         // Top-to-bottom fading area gradient fill (Argus style)
         if fill_area {
@@ -613,6 +641,65 @@ pub fn argus_sparkline(
                         window, bounds, g, win_start, win_end, min_v, max_v, color, 1.5, true,
                         false, 4.0,
                     );
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Dual-series overview sparkline: solid + area gradient for primary (Rx),
+/// dashed without area fill for secondary (Tx).
+pub fn argus_dual_sparkline(
+    primary: Vec<(f64, Option<f64>)>,
+    secondary: Vec<(f64, Option<f64>)>,
+    ymin: f64,
+    ymax: f64,
+    primary_color: Hsla,
+    secondary_color: Hsla,
+    height_px: f32,
+    use_live_clock: bool,
+) -> impl IntoElement {
+    let min_v = ymin.min(ymax - 1.0);
+    let max_v = ymax.max(min_v + 1.0);
+    let primary_geom = cached_geometry(&primary);
+    let secondary_geom = cached_geometry(&secondary);
+    let last_ts = primary
+        .last()
+        .map(|&(t, _)| t)
+        .or_else(|| secondary.last().map(|&(t, _)| t))
+        .unwrap_or(0.0);
+
+    div()
+        .w_full()
+        .h(px(height_px))
+        .relative()
+        .overflow_hidden()
+        .child(
+            canvas(
+                move |_, _, _| {},
+                move |bounds: Bounds<_>, _, window, _| {
+                    let win_end = if use_live_clock {
+                        let clk = clock_end();
+                        if clk > 0.0 { clk } else { last_ts }
+                    } else {
+                        last_ts
+                    };
+                    if win_end <= 0.0 {
+                        return;
+                    }
+                    let win_start = win_end - WINDOW_MS;
+                    if let Some(ref pg) = primary_geom {
+                        paint_series(
+                            window, bounds, pg, win_start, win_end, min_v, max_v, primary_color,
+                            1.5, true, false, 4.0,
+                        );
+                    }
+                    if let Some(ref sg) = secondary_geom {
+                        paint_series(
+                            window, bounds, sg, win_start, win_end, min_v, max_v, secondary_color,
+                            1.35, false, true, 4.0,
+                        );
+                    }
                 },
             )
             .size_full(),
@@ -842,5 +929,37 @@ mod tests {
         let g1 = cached_geometry(&s).unwrap();
         let g2 = cached_geometry(&s).unwrap();
         assert!(Arc::ptr_eq(&g1, &g2));
+    }
+
+    #[test]
+    fn project_run_single_sample_returns_dot_not_full_width_line() {
+        let out = project_run(&[], (59_000.0, 40.0), 0.0, 60_000.0, 0.0, 0.0, 300.0, 4.0, 50.0, 0.0, 100.0, false);
+        match out {
+            ProjectedRun::SingleDot(x, y) => {
+                assert!((x - 295.0).abs() < 0.1);
+                assert!((y - 34.0).abs() < 0.1);
+            }
+            other => panic!("expected SingleDot, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn project_run_empty_clip_returns_empty_not_full_width_line() {
+        let cubics = Cubic::through(&[(61_000.0, 20.0), (62_000.0, 50.0)], true);
+        let out = project_run(&cubics, (61_000.0, 20.0), 0.0, 60_000.0, 0.0, 0.0, 300.0, 4.0, 50.0, 0.0, 100.0, false);
+        assert_eq!(out, ProjectedRun::Empty);
+    }
+
+    #[test]
+    fn project_run_early_startup_leaves_left_empty_when_extend_left_false() {
+        let cubics = Cubic::through(&[(55_000.0, 25.0), (60_000.0, 75.0)], true);
+        let out = project_run(&cubics, (55_000.0, 25.0), 0.0, 60_000.0, 0.0, 0.0, 300.0, 4.0, 50.0, 0.0, 100.0, false);
+        match out {
+            ProjectedRun::Polyline(pts) => {
+                assert!(pts.first().unwrap().0 > 270.0);
+                assert!((pts.last().unwrap().0 - 300.0).abs() < 0.5);
+            }
+            other => panic!("expected Polyline, got {:?}", other),
+        }
     }
 }

@@ -9,11 +9,10 @@ use crate::barq::widgets::*;
 use crate::barq::BarqApp;
 use crate::net::{NetTopoInfo, SpeedPhase, SPEED_NODES};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::chart::PieChart;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    Animation, AnimationExt, Context, FontWeight, Hsla, IntoElement, ParentElement, SharedString,
-    Styled, div, prelude::*, px,
+    Animation, AnimationExt, Bounds, Context, FontWeight, Hsla, IntoElement, ParentElement,
+    PathBuilder, SharedString, Styled, canvas, div, point, prelude::*, px,
 };
 use std::sync::{Arc, Mutex};
 
@@ -27,11 +26,12 @@ pub fn page(
     content_width: f32,
     cx: &mut Context<BarqApp>,
 ) -> impl IntoElement {
-    let (diag, diag_running, st, busy) = {
+    let (diag, diag_running, diag_active_step, st, busy) = {
         let g = slow.lock().unwrap_or_else(|e| e.into_inner());
         (
             g.diag.clone(),
             g.diag_running,
+            g.diag_active_step,
             g.speedtest.clone(),
             g.busy.is_some(),
         )
@@ -94,6 +94,7 @@ pub fn page(
                         .child(diagnostics_panel(
                             diag,
                             diag_running,
+                            diag_active_step,
                             busy,
                             slow_diag,
                             slow_repair,
@@ -444,15 +445,7 @@ fn speedtest_dashboard(
         "下载 Mbps"
     };
 
-    // Build 3-slice ring for PieChart: filled arc + remaining track + bottom open gap (25%).
-    let active_arc = 0.75_f32 * frac;
-    let rem_arc = (0.75_f32 - active_arc).max(0.001);
-    let mut ring_parts: Vec<(usize, f32, Hsla)> = Vec::new();
-    if active_arc > 0.004 {
-        ring_parts.push((0, active_arc, gauge_color));
-    }
-    ring_parts.push((1, rem_arc, tok::panel2()));
-    ring_parts.push((2, 0.25, tok::panel().alpha(0.0)));
+    let gauge_has_val = gauge_val >= 0.05;
 
     // Selected node + local network metadata for Speedtest-style footer
     let sel_node = SPEED_NODES.get(st.node_idx).unwrap_or(&SPEED_NODES[0]);
@@ -542,17 +535,21 @@ fn speedtest_dashboard(
                     .into_any_element()
                 }),
         )
-        // Top 3 KPI readings: Ping / Download / Upload (Speedtest layout)
+        // Top 3 KPI readings: single-layer borderless 3-column aligned strip with hairline dividers
         .child(
             div()
-                .grid()
-                .grid_cols(3)
-                .gap(px(space::SM))
-                .child(speed_kpi_box("Ping", &ping_str, "ms", tok::text(), st.phase == SpeedPhase::Latency))
-                .child(speed_kpi_box("下载", &down_str, "Mbps", tok::metric_net(), st.phase == SpeedPhase::Download))
-                .child(speed_kpi_box("上传", &up_str, "Mbps", tok::green(), st.phase == SpeedPhase::Upload)),
+                .w_full()
+                .rounded(px(radius::SM))
+                .bg(tok::inset())
+                .flex()
+                .items_stretch()
+                .child(speed_kpi_col("Ping", &ping_str, "ms", tok::accent(), st.phase == SpeedPhase::Latency))
+                .child(div().w(px(1.)).my(px(space::SM)).bg(tok::border()))
+                .child(speed_kpi_col("下载", &down_str, "Mbps", tok::metric_net(), st.phase == SpeedPhase::Download))
+                .child(div().w(px(1.)).my(px(space::SM)).bg(tok::border()))
+                .child(speed_kpi_col("上传", &up_str, "Mbps", tok::green(), st.phase == SpeedPhase::Upload)),
         )
-        // Center Speedtest Arc Gauge
+        // Center Speedtest Graduated Tick Arc Gauge (PathBuilder)
         .child(
             div()
                 .w_full()
@@ -560,87 +557,39 @@ fn speedtest_dashboard(
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(space::XS))
-                .child(
-                    div()
-                        .size(px(164.))
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .size(px(156.))
-                                .child(
-                                    PieChart::new(ring_parts)
-                                        .id("net-speed-gauge")
-                                        .value(|p| p.1)
-                                        .color(|p| p.2)
-                                        .inner_radius(58.)
-                                        .outer_radius(74.)
-                                        .pad_angle(0.01)
-                                        .interactive(false)
-                                        .appear(false),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .font(mono_font())
-                                        .text_size(px(28.))
-                                        .line_height(px(32.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if gauge_val >= 0.05 { gauge_color } else { tok::text() })
-                                        .child(gauge_big),
-                                )
-                                .child(
-                                    div()
-                                        .font(mono_font())
-                                        .text_size(px(fs::META))
-                                        .line_height(px(lh::META))
-                                        .text_color(tok::muted())
-                                        .child(gauge_sub),
-                                )
-                                .child(
-                                    div()
-                                        .font(mono_font())
-                                        .text_size(px(10.))
-                                        .line_height(px(14.))
-                                        .text_color(tok::faint())
-                                        .child(format!("0 — {gauge_scale_max:.0}")),
-                                ),
-                        ),
-                ),
+                .child(speed_arc_gauge(
+                    frac,
+                    gauge_color,
+                    gauge_big,
+                    gauge_sub,
+                    gauge_scale_max,
+                    gauge_has_val,
+                )),
         )
-        // Node selector pills
+        // Uniform 3-column node selector grid (no ragged wrapping)
         .child(
             div()
-                .flex()
-                .items_center()
-                .flex_wrap()
+                .w_full()
+                .grid()
+                .grid_cols(3)
                 .gap(px(space::XS))
                 .children(SPEED_NODES.iter().enumerate().map(|(idx, node)| {
                     let sel = st.node_idx == idx;
                     let sl = slow_node.clone();
                     div()
                         .id(SharedString::from(format!("net-speed-node-{}", node.id)))
-                        .h(px(24.))
+                        .h(px(26.))
                         .px(px(space::SM))
                         .rounded(px(radius::SM))
                         .flex()
                         .items_center()
+                        .justify_center()
+                        .truncate()
                         .bg(if sel { tok::wash_selected() } else { tok::inset() })
                         .when(sel, |d| d.shadow_xs())
                         .text_size(px(fs::META))
                         .line_height(px(lh::META))
+                        .font_weight(if sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                         .text_color(if sel { tok::accent() } else { tok::muted() })
                         .when(!running, |d| {
                             d.cursor_pointer()
@@ -700,7 +649,7 @@ fn speedtest_dashboard(
                     .child(err),
             )
         })
-        // Speedtest-style footer: server node + local network
+        // Single-line aligned footer: server node + local Wi-Fi + latest speedtest summary
         .child(
             div()
                 .border_t_1()
@@ -712,106 +661,265 @@ fn speedtest_dashboard(
                 .gap(px(space::SM))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(4.))
-                        .child(Icon::new(IconName::Globe).size(px(12.)).text_color(tok::faint()))
+                        .gap(px(space::SM))
                         .child(
                             div()
-                                .truncate()
-                                .text_size(px(fs::META))
-                                .line_height(px(lh::META))
-                                .text_color(tok::muted())
-                                .child(node_meta),
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(Icon::new(IconName::Globe).size(px(12.)).text_color(tok::faint()))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(fs::META))
+                                        .line_height(px(lh::META))
+                                        .text_color(tok::muted())
+                                        .child(node_meta),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(Icon::new(IconName::Wifi).size(px(12.)).text_color(tok::faint()))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font(mono_font())
+                                        .text_size(px(fs::META))
+                                        .line_height(px(lh::META))
+                                        .text_color(tok::faint())
+                                        .child(local_net),
+                                ),
                         ),
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(Icon::new(IconName::Wifi).size(px(12.)).text_color(tok::faint()))
-                        .child(
-                            div()
-                                .truncate()
-                                .font(mono_font())
-                                .text_size(px(fs::META))
-                                .line_height(px(lh::META))
-                                .text_color(tok::faint())
-                                .child(local_net),
-                        ),
-                ),
-        )
-        // Compact recent valid history (last 3 runs)
-        .when(!valid_history.is_empty(), |d| {
-            d.child(
-                div()
-                    .border_t_1()
-                    .border_color(tok::border())
-                    .pt(px(space::XS))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(valid_history.into_iter().map(|r| {
-                        let d_s = r.down_mbps.map(|v| format!("↓{v:.1}")).unwrap_or_else(|| "↓—".into());
-                        let u_s = r.up_mbps.filter(|&v| v >= 0.05).map(|v| format!("↑{v:.1}")).unwrap_or_else(|| "↑—".into());
-                        let l_s = r.latency_ms.map(|v| format!("{v:.0}ms")).unwrap_or_else(|| "—".into());
+                .when_some(valid_history.first().copied(), |d, r| {
+                    let d_s = r.down_mbps.map(|v| format!("↓{v:.1}")).unwrap_or_else(|| "↓—".into());
+                    let u_s = r.up_mbps.filter(|&v| v >= 0.05).map(|v| format!("↑{v:.1}")).unwrap_or_else(|| "↑—".into());
+                    let l_s = r.latency_ms.map(|v| format!("{v:.0}ms")).unwrap_or_else(|| "—".into());
+                    d.child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(space::SM))
+                            .gap(px(6.))
                             .font(mono_font())
                             .text_size(px(fs::META))
                             .line_height(px(lh::META))
-                            .child(div().text_color(tok::faint()).child(r.timestamp.clone()))
-                            .child(div().flex_1().truncate().text_color(tok::muted()).child(r.node_label.clone()))
+                            .child(div().text_color(tok::faint()).child("上次"))
                             .child(div().text_color(tok::metric_net()).child(d_s))
                             .child(div().text_color(tok::green()).child(u_s))
-                            .child(div().text_color(tok::faint()).child(l_s))
-                    })),
-            )
-        })
+                            .child(div().text_color(tok::faint()).child(l_s)),
+                    )
+                }),
+        )
 }
 
-fn speed_kpi_box(label: &str, value: &str, unit: &str, col: Hsla, active: bool) -> impl IntoElement {
+fn speed_kpi_col(label: &str, value: &str, unit: &str, col: Hsla, active: bool) -> impl IntoElement {
+    let has_val = value != "—";
     div()
-        .rounded(px(radius::SM))
-        .bg(if active { col.alpha(0.12) } else { tok::inset() })
-        .px(px(space::SM))
-        .py(px(space::XS))
+        .flex_1()
+        .min_w_0()
+        .px(px(space::MD))
+        .py(px(space::SM))
         .flex()
         .flex_col()
         .gap(px(2.))
         .child(
             div()
-                .text_size(px(fs::META))
-                .line_height(px(lh::META))
-                .text_color(tok::faint())
-                .child(label.to_string()),
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_size(px(fs::META))
+                        .line_height(px(lh::META))
+                        .text_color(if active { col } else { tok::faint() })
+                        .child(label.to_string()),
+                )
+                .when(active, |d| {
+                    d.child(div().size(px(6.)).rounded_full().bg(col))
+                }),
         )
         .child(
             div()
                 .flex()
                 .items_baseline()
-                .gap(px(3.))
+                .gap(px(4.))
                 .child(
                     div()
                         .font(mono_font())
                         .text_size(px(fs::SECTION))
                         .line_height(px(lh::SECTION))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(col)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if has_val || active { col } else { tok::text() })
                         .child(value.to_string()),
                 )
                 .child(
                     div()
                         .font(mono_font())
-                        .text_size(px(10.))
-                        .line_height(px(14.))
+                        .text_size(px(fs::META))
+                        .line_height(px(lh::META))
                         .text_color(tok::faint())
                         .child(unit.to_string()),
+                ),
+        )
+}
+
+fn paint_arc_cap(window: &mut gpui_kit::Window, cx: f32, cy: f32, r: f32, col: Hsla) {
+    let mut cap = PathBuilder::fill();
+    for i in 0..=14 {
+        let a = (i as f32 / 14.0) * std::f32::consts::TAU;
+        let p = point(px(cx + r * a.cos()), px(cy + r * a.sin()));
+        if i == 0 {
+            cap.move_to(p);
+        } else {
+            cap.line_to(p);
+        }
+    }
+    cap.close();
+    if let Ok(path) = cap.build() {
+        window.paint_path(path, col);
+    }
+}
+
+fn speed_arc_gauge(
+    frac: f32,
+    gauge_color: Hsla,
+    gauge_big: String,
+    gauge_sub: &'static str,
+    scale_max: f64,
+    has_val: bool,
+) -> impl IntoElement {
+    let track_col = tok::gauge_track();
+    let tick_idle = tok::border2().alpha(0.85);
+    let tip_col = tok::panel();
+    div()
+        .w(px(192.))
+        .h(px(156.))
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            canvas(
+                move |_, _, _| {},
+                move |bounds: Bounds<_>, _, window, _| {
+                    let cx = bounds.origin.x.as_f32() + bounds.size.width.as_f32() * 0.5;
+                    let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.56;
+                    let r_arc = 60.0_f32;
+                    let stroke_w = 8.0_f32;
+                    let start_rad = 150.0_f32.to_radians();
+                    let sweep_rad = 240.0_f32.to_radians();
+                    let clamped = frac.clamp(0.0, 1.0);
+
+                    // 25 graduated outer ticks (major at 0/25/50/75/100%)
+                    for i in 0..=24usize {
+                        let tf = i as f32 / 24.0;
+                        let a = start_rad + sweep_rad * tf;
+                        let major = i % 6 == 0;
+                        let r0 = r_arc + 8.0;
+                        let r1 = r0 + if major { 6.0 } else { 3.5 };
+                        let mut tb = PathBuilder::stroke(px(if major { 1.5 } else { 1.0 }));
+                        tb.move_to(point(px(cx + r0 * a.cos()), px(cy + r0 * a.sin())));
+                        tb.line_to(point(px(cx + r1 * a.cos()), px(cy + r1 * a.sin())));
+                        if let Ok(tp) = tb.build() {
+                            let tc = if clamped > 0.002 && tf <= clamped {
+                                gauge_color.alpha(if major { 0.85 } else { 0.55 })
+                            } else {
+                                tick_idle
+                            };
+                            window.paint_path(tp, tc);
+                        }
+                    }
+
+                    // Background arc track + rounded end caps
+                    let mut bg = PathBuilder::stroke(px(stroke_w));
+                    for i in 0..=64usize {
+                        let a = start_rad + sweep_rad * (i as f32 / 64.0);
+                        let p = point(px(cx + r_arc * a.cos()), px(cy + r_arc * a.sin()));
+                        if i == 0 {
+                            bg.move_to(p);
+                        } else {
+                            bg.line_to(p);
+                        }
+                    }
+                    if let Ok(bp) = bg.build() {
+                        window.paint_path(bp, track_col);
+                    }
+                    let end_rad = start_rad + sweep_rad;
+                    paint_arc_cap(window, cx + r_arc * start_rad.cos(), cy + r_arc * start_rad.sin(), stroke_w * 0.5, track_col);
+                    paint_arc_cap(window, cx + r_arc * end_rad.cos(), cy + r_arc * end_rad.sin(), stroke_w * 0.5, track_col);
+
+                    // Active progress arc + rounded end caps
+                    if clamped > 0.002 {
+                        let steps = ((clamped * 64.0).ceil() as usize).max(2);
+                        let cur_end = start_rad + sweep_rad * clamped;
+                        let mut fg = PathBuilder::stroke(px(stroke_w));
+                        for i in 0..=steps {
+                            let a = start_rad + (cur_end - start_rad) * (i as f32 / steps as f32);
+                            let p = point(px(cx + r_arc * a.cos()), px(cy + r_arc * a.sin()));
+                            if i == 0 {
+                                fg.move_to(p);
+                            } else {
+                                fg.line_to(p);
+                            }
+                        }
+                        if let Ok(fp) = fg.build() {
+                            window.paint_path(fp, gauge_color);
+                        }
+                        paint_arc_cap(window, cx + r_arc * start_rad.cos(), cy + r_arc * start_rad.sin(), stroke_w * 0.5, gauge_color);
+                        let ex = cx + r_arc * cur_end.cos();
+                        let ey = cy + r_arc * cur_end.sin();
+                        paint_arc_cap(window, ex, ey, stroke_w * 0.5, gauge_color);
+                        paint_arc_cap(window, ex, ey, 2.0, tip_col);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .pt(px(14.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .font(mono_font())
+                        .text_size(px(28.))
+                        .line_height(px(32.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if has_val { gauge_color } else { tok::text() })
+                        .child(gauge_big),
+                )
+                .child(
+                    div()
+                        .font(mono_font())
+                        .text_size(px(fs::META))
+                        .line_height(px(lh::META))
+                        .text_color(tok::muted())
+                        .child(gauge_sub),
+                )
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .font(mono_font())
+                        .text_size(px(fs::META))
+                        .line_height(px(lh::META))
+                        .text_color(tok::faint())
+                        .child(format!("0 — {scale_max:.0} Mbps")),
                 ),
         )
 }
@@ -819,6 +927,7 @@ fn speed_kpi_box(label: &str, value: &str, unit: &str, col: Hsla, active: bool) 
 fn diagnostics_panel(
     diag: Option<Vec<(&'static str, String, bool)>>,
     diag_running: bool,
+    diag_active_step: Option<usize>,
     busy: bool,
     slow_diag: Arc<Mutex<Slow>>,
     slow_repair: Arc<Mutex<Slow>>,
@@ -833,6 +942,22 @@ fn diagnostics_panel(
         "网络代理",
         "上网流畅度",
     ];
+    let completed = diag.as_ref().map(|d| d.len().min(6)).unwrap_or(0);
+    let fails = diag
+        .as_ref()
+        .map(|d| d.iter().take(6).filter(|(_, _, ok)| !ok).count())
+        .unwrap_or(0);
+    let subtitle = if diag_running {
+        format!("六项连通性与安全检查 · 已完成 {completed}/6")
+    } else if completed == 6 {
+        if fails == 0 {
+            "已完成 6/6 · 全部通过".to_string()
+        } else {
+            format!("已完成 6/6 · {fails} 项异常")
+        }
+    } else {
+        "六项连通性与安全检查".to_string()
+    };
     panel()
         .p(px(space::LG))
         .gap(px(space::MD))
@@ -858,8 +983,8 @@ fn diagnostics_panel(
                             div()
                                 .text_size(px(fs::SUB))
                                 .line_height(px(lh::SUB))
-                                .text_color(tok::faint())
-                                .child("六项连通性与安全检查"),
+                                .text_color(if diag_running { tok::accent() } else { tok::faint() })
+                                .child(subtitle),
                         ),
                 )
                 .child(div().flex_1())
@@ -876,15 +1001,16 @@ fn diagnostics_panel(
         )
         .child(inset_rows().children(ITEMS.iter().enumerate().map(|(i, name)| {
             let result = diag.as_ref().and_then(|d| d.get(i)).cloned();
-            let state = if diag_running {
+            let state = if let Some((_, _, ok)) = &result {
+                if *ok { 2u8 } else { 3u8 }
+            } else if diag_running && diag_active_step == Some(i) {
                 1u8
-            } else if let Some((_, _, ok)) = &result {
-                if *ok { 2 } else { 3 }
             } else {
-                0
+                0u8
             };
             let detail = result.as_ref().map(|(_, d, _)| d.as_str()).unwrap_or("");
             let is_err = state == 3;
+            let is_active = state == 1;
             let icon = match i {
                 0 => IconName::Cpu,
                 1 => IconName::Wifi,
@@ -908,6 +1034,7 @@ fn diagnostics_panel(
                 .flex()
                 .flex_col()
                 .when(i > 0, |d| d.border_t_1().border_color(tok::border()))
+                .when(is_active, |d| d.bg(tok::wash_selected()))
                 .child(
                     div()
                         .flex()
@@ -923,14 +1050,21 @@ fn diagnostics_panel(
                                 .items_center()
                                 .justify_center()
                                 .child(Icon::new(icon).size(px(15.)).text_color(
-                                    if is_err { tok::red() } else { tok::muted() },
+                                    if is_err {
+                                        tok::red()
+                                    } else if is_active {
+                                        tok::accent()
+                                    } else {
+                                        tok::muted()
+                                    },
                                 )),
                         )
                         .child(
                             div()
                                 .text_size(px(fs::BODY))
                                 .line_height(px(lh::BODY))
-                                .text_color(tok::text())
+                                .font_weight(if is_active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                .text_color(if is_active { tok::accent() } else { tok::text() })
                                 .child(*name),
                         )
                         .when(!detail.is_empty(), |d| {
@@ -976,10 +1110,14 @@ fn diagnostics_panel(
                         })
                         .child(match state {
                             1 => div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
                                 .font(mono_font())
                                 .text_size(px(fs::META))
                                 .line_height(px(lh::META))
-                                .text_color(tok::muted())
+                                .text_color(tok::accent())
+                                .child(div().size(px(6.)).rounded_full().bg(tok::accent()))
                                 .child("检测中…")
                                 .into_any_element(),
                             2 => div()
@@ -991,7 +1129,7 @@ fn diagnostics_panel(
                                 .line_height(px(lh::META))
                                 .text_color(tok::green())
                                 .child(Icon::new(IconName::Check).size(px(12.)).text_color(tok::green()))
-                                .child("正常")
+                                .child("通过")
                                 .into_any_element(),
                             3 => status_badge("异常", tok::red()).into_any_element(),
                             _ => div()

@@ -57,15 +57,6 @@ pub(super) fn social_kind_color(k: SocialKind) -> Hsla {
     }
 }
 
-pub(super) fn large_type_color(t: LargeType) -> Hsla {
-    match t {
-        LargeType::Video => tok::amber(),
-        LargeType::Archive => tok::violet(),
-        LargeType::ImageIso => tok::accent(),
-        LargeType::Other | LargeType::All => tok::green(),
-    }
-}
-
 pub(super) fn social_filtered_indices(
     items: &[clean::social::SocialItem],
     age: AgeFilter,

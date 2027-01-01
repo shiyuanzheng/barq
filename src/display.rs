@@ -2,7 +2,7 @@
 //! 1. Refresh rate enumeration & switching via EnumDisplaySettingsW / ChangeDisplaySettingsExW
 //!    with mandatory read-back verification and automatic rollback on failure.
 //! 2. Eye-care color temperature via native Win32 GDI GetDeviceGammaRamp / SetDeviceGammaRamp
-//!    (Kelvin LUT: standard 6500K / eye-care 5200K / warm 4000K / custom 2700K–6500K,
+//!    (Kelvin LUT: standard 6500K / eye-care 5200K / warm 4000K / custom 3400K–6500K,
 //!    always or night schedule 21:00–07:00), with read-back check and restore-to-identity.
 //!
 //! Clean-room Rust implementation; inspired conceptually by ThinkBook Toolkit's display
@@ -238,7 +238,7 @@ pub enum EyeCareMode {
     Off,      // 6500K identity
     EyeCare,  // 5200K comfortable reading
     Warm,     // 4000K warm / amber tint
-    Custom,   // user-selected 2700K..=6500K
+    Custom,   // user-selected 3400K..=6500K
 }
 
 impl EyeCareMode {
@@ -273,7 +273,7 @@ impl EyeCareMode {
             Self::Off => 6500,
             Self::EyeCare => 5200,
             Self::Warm => 4000,
-            Self::Custom => custom_k.clamp(2700, 6500),
+            Self::Custom => custom_k.clamp(3400, 6500),
         }
     }
 }
@@ -289,11 +289,11 @@ pub fn set_saved_eyecare(mode: EyeCareMode) {
 }
 
 pub fn custom_kelvin() -> u32 {
-    (crate::settings::get_u64("eyecare_custom_k", 4500) as u32).clamp(2700, 6500)
+    (crate::settings::get_u64("eyecare_custom_k", 4500) as u32).clamp(3400, 6500)
 }
 
 pub fn set_custom_kelvin(k: u32) {
-    crate::settings::set_u64("eyecare_custom_k", k.clamp(2700, 6500) as u64);
+    crate::settings::set_u64("eyecare_custom_k", k.clamp(3400, 6500) as u64);
 }
 
 pub fn night_only() -> bool {
@@ -346,9 +346,10 @@ fn identity_ramp() -> GammaRamp {
     r
 }
 
-/// Tanner Helland blackbody RGB gain approximation for 2700K–6500K.
+/// Tanner Helland blackbody RGB gain approximation for 3400K–6500K
+/// (Windows GDI SetDeviceGammaRamp requires all RGB gains >= 0.50).
 pub fn kelvin_rgb_gains(kelvin: u32) -> (f64, f64, f64) {
-    let k = (kelvin.clamp(2700, 6500) as f64) / 100.0;
+    let k = (kelvin.clamp(3400, 6500) as f64) / 100.0;
     let r = 1.0_f64;
     let g = ((99.4708025861 * k.ln() - 161.1195681661) / 255.0).clamp(0.35, 1.0);
     let b = ((138.5177312231 * (k - 10.0).ln() - 305.0447927307) / 255.0).clamp(0.18, 1.0);
@@ -466,6 +467,12 @@ mod tests {
         assert!(b65 > b52 && b52 > b40);
         assert!(g65 >= g52 && g52 >= g40);
         assert_eq!(EyeCareMode::EyeCare.kelvin(4500), 5200);
-        assert_eq!(EyeCareMode::Custom.kelvin(2000), 2700);
+        assert_eq!(EyeCareMode::Custom.kelvin(2000), 3400);
+    }
+
+    #[test]
+    fn kelvin_3400_meets_gdi_gamma_ramp_blue_gain_floor() {
+        let (r, g, b) = kelvin_rgb_gains(3400);
+        assert!(r >= 0.50 && g >= 0.50 && b >= 0.50, "3400K gains must be >= 0.50: ({r}, {g}, {b})");
     }
 }

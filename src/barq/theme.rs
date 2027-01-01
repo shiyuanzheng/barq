@@ -19,14 +19,10 @@ pub mod motion {
     #[allow(dead_code)]
     pub const SPRING_GENTLE: SpringConfig = SpringConfig::new(280.0, 33.5, 1.0);
 
-    /// Menus, dropdowns, OSD, tooltips (in-place opacity fade only).
-    pub const MENU_MS: u64 = 100;
     /// Switch thumb, tray flyout, toasts, page transitions, sidebar, inline state changes.
     pub const FAST_MS: u64 = 120;
     /// Overlays, detail drawer, overlay right rail, command palette, modal enter.
     pub const BASE_MS: u64 = 180;
-    /// Voluntary close / cancel fade out.
-    pub const EXIT_MS: u64 = 120;
     /// Chart visual smoothing window between real 1s samples (never alters stored values).
     #[allow(dead_code)]
     pub const CHART_INTERP_MS: u64 = 280;
@@ -355,6 +351,7 @@ pub mod tok {
         }
     }
     pub fn on_accent() -> Hsla { pick(0xffffff, 0xffffff) }
+    #[cfg(test)]
     pub fn dolby_icon_hex(dark: bool, active: bool) -> u32 {
         match (dark, active) {
             (true, true) => 0xe9edf3,
@@ -362,9 +359,6 @@ pub mod tok {
             (false, true) => 0x202833,
             (false, false) => 0x4d5a6c,
         }
-    }
-    pub fn dolby_icon(active: bool) -> Hsla {
-        rgb(dolby_icon_hex(is_dark(), active)).into()
     }
     pub fn on_danger() -> Hsla { rgb(0xffffff).into() }
     #[allow(dead_code)]
@@ -375,12 +369,9 @@ pub mod tok {
     pub fn amber() -> Hsla { pick(0xd99b3d, 0x96600b) }
     pub fn red() -> Hsla { pick(0xd95b55, 0xae322c) }
     pub fn violet() -> Hsla { pick(0x9b87d9, 0x624ea8) }
-    // refined-v2 switch: ON = pale track #d7e6ee + dark thumb #26313d;
-    // OFF = inset track + light thumb #c3ccd9. Track is NEUTRAL, not accent.
-    pub fn switch_on_track() -> Hsla { pick(0xd7e6ee, 0x34495e) }
-    pub fn switch_on_thumb() -> Hsla { pick(0x26313d, 0xf5f8fc) }
-    pub fn switch_off_thumb() -> Hsla { pick(0xc3ccd9, 0x9aa5b3) }
     pub fn switch_off() -> Hsla { pick(0x343a44, 0x9aa5b3) }
+    /// Opaque subtle groove for arc gauges (prevents translucent cap-overlap seams).
+    pub fn gauge_track() -> Hsla { pick(0x303846, 0xdce3ec) }
 
     // Fixed metric identity colors (Argus spec, decoupled from selection accent):
     // CPU blue, Memory purple, Disk orange, Network green, GPU pink, Battery yellow-green.

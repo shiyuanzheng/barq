@@ -398,6 +398,7 @@ pub struct SpeedtestState {
 pub struct Slow {
     pub diag: Option<Vec<(&'static str, String, bool)>>,
     pub diag_running: bool,
+    pub diag_active_step: Option<usize>,
     pub speedtest: SpeedtestState,
     pub speedtest_modal_open: bool,
     pub speedtest_closing_at: Option<Instant>,
@@ -507,11 +508,6 @@ impl Slow {
         } else {
             self.modal_closing_at = None;
         }
-    }
-
-    pub fn open_speedtest_modal(&mut self) {
-        self.speedtest_modal_open = true;
-        self.speedtest_closing_at = None;
     }
 
     pub fn request_close_speedtest_modal(&mut self) {
@@ -706,12 +702,6 @@ pub fn release_busy(slow: &Arc<Mutex<Slow>>) {
     let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
     g.busy = None;
     g.busy_at = None;
-}
-
-pub fn is_busy(slow: &Arc<Mutex<Slow>>) -> bool {
-    let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
-    expire_busy(&mut g);
-    g.busy.is_some()
 }
 
 pub fn is_admin() -> bool {

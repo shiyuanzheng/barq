@@ -231,7 +231,7 @@ fn main() {
                 match rest[i].as_str() {
                     "--page" => {
                         if let Some(p) = rest.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
-                            entry = barq::UiEntry::Main(p.min(tray::pages::SETTINGS));
+                            entry = barq::UiEntry::Main(p.min(tray::pages::DEVICES));
                             i += 1;
                         }
                     }

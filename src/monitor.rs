@@ -641,18 +641,12 @@ impl Monitor {
         if self.tick_count % 5 == 0 {
             self.last_batt = crate::telemetry::battery::sample_battery();
             if let Some(w) = self.last_batt.watts() {
-                // Filter EC single-tick power spikes (e.g. -60W/+38W transient glitches
-                // when AC state transitions or SMBus returns garbage): require plausible
-                // laptop range (-50..=105 W) and 2-sample continuity (delta <= 20 W).
-                if (-50.0..=105.0).contains(&w) {
-                    if let Some(prev) = self.last_batt_w {
-                        if (w - prev).abs() <= 20.0 {
-                            self.batt_min_w = Some(self.batt_min_w.map_or(w, |m| m.min(w)));
-                            self.batt_max_w = Some(self.batt_max_w.map_or(w, |m| m.max(w)));
-                        }
-                    }
-                    self.last_batt_w = Some(w);
-                }
+                crate::telemetry::battery::update_battery_power_extremes(
+                    &mut self.batt_min_w,
+                    &mut self.batt_max_w,
+                    &mut self.last_batt_w,
+                    w,
+                );
             }
         }
         // Optional low-overhead CSV sensor recorder reusing current tick values.
@@ -990,7 +984,7 @@ pub fn snapshot() -> MonState {
 fn fmt_counter(h: usize) -> Option<f64> {
     let mut v = PDH_FMT_COUNTERVALUE { CStatus: 0, d: 0.0 };
     unsafe {
-        if PdhGetFormattedCounterValue(h, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut v) != 0
+        if PdhGetFormattedCounterValue(h, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut v as *mut PDH_FMT_COUNTERVALUE as *mut std::ffi::c_void) != 0
             || v.CStatus != 0
         {
             return None;
@@ -1087,7 +1081,7 @@ extern "system" {
     fn PdhOpenQueryW(datasource: *const u16, userdata: usize, query: *mut usize) -> u32;
     fn PdhAddEnglishCounterW(query: usize, path: *const u16, userdata: usize, counter: *mut usize) -> u32;
     fn PdhCollectQueryData(query: usize) -> u32;
-    fn PdhGetFormattedCounterValue(counter: usize, format: u32, ty: *mut u32, value: *mut PDH_FMT_COUNTERVALUE) -> u32;
+    fn PdhGetFormattedCounterValue(counter: usize, format: u32, ty: *mut u32, value: *mut std::ffi::c_void) -> u32;
     fn PdhExpandWildCardPathW(datasource: *const u16, path: *const u16, list: *mut u16, size: *mut u32, flags: u32) -> u32;
     fn PdhRemoveCounter(counter: usize) -> u32;
     fn PdhCloseQuery(query: usize) -> u32;

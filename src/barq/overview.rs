@@ -6,7 +6,7 @@
 use super::actions;
 use super::charts;
 use super::state::*;
-use super::theme::{fs, h, lh, mono_font, radius, space, tok, ui_font};
+use super::theme::{fs, lh, mono_font, radius, space, tok, ui_font};
 use super::widgets::{
     barq_switch, btn, meta_pill, sect, status_badge,
 };

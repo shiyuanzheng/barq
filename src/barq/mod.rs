@@ -140,7 +140,7 @@ fn spawn_nav_watcher() {
             }
             if let Ok(s) = std::fs::read_to_string(tray::nav_req_path()) {
                 if let Ok(p) = s.trim().parse::<usize>() {
-                    tray::PAGE.store(p.min(SETTINGS), Ordering::Relaxed);
+                    tray::PAGE.store(p.min(DEVICES), Ordering::Relaxed);
                     tray::wake_ui();
                 }
             }
@@ -291,7 +291,7 @@ pub fn run_ui(entry: UiEntry, uac_declined: bool) {
                     seq: 1,
                     title,
                     sub,
-                    glyph,
+                    icon_kind: osd::normalize_icon_kind(&glyph).into(),
                     until: Instant::now() + Duration::from_millis(dur_ms),
                     opacity: osd::osd_opacity(),
                     position: osd::osd_position(),
@@ -656,7 +656,7 @@ fn open_osd_window(
                 seq: init_st.seq,
                 title: init_st.title,
                 sub: init_st.sub,
-                glyph: init_st.glyph,
+                icon_kind: init_st.icon_kind,
                 opacity: init_st.opacity,
                 exiting: false,
                 _sub: None,
@@ -1157,7 +1157,7 @@ impl Render for BarqApp {
                                     Animation::new(anim_dur).with_easing(ease_out_quint()),
                                     move |el, d| {
                                         let p = if closing { 1.0 - d } else { d };
-                                        el.opacity(p).mr(px(-(1.0 - p) * 20.0))
+                                        el.opacity(p)
                                     },
                                 ),
                         )
@@ -1168,7 +1168,12 @@ impl Render for BarqApp {
             .when_some(modal_el, |d, el| d.child(el))
             .when_some(speedtest_el, |d, el| d.child(el))
             .when_some(toasts_el, |d, el| d.child(el))
-            .when(osd::sensor_osd_config().enabled, |d| {
+            .when(
+                {
+                    let cfg = osd::sensor_osd_config();
+                    osd::should_show_sensor_osd(cfg.enabled, cfg.always_top, VISIBLE.load(Ordering::Relaxed))
+                },
+                |d| {
                 let items = osd::format_sensor_osd_items(&snap.mon);
                 if items.is_empty() {
                     return d;
@@ -1556,7 +1561,7 @@ impl Render for Flyout {
                     .with_animation(
                         "flyout-enter",
                         Animation::new(theme::motion::dur(theme::motion::BASE_MS)).with_easing(ease_out_quint()),
-                        |el, d| el.opacity(d).mt(px((1.0 - d) * 8.0)),
+                        |el, d| el.opacity(d),
                     )
             )
     }
@@ -1578,7 +1583,7 @@ struct OsdView {
     seq: u64,
     title: String,
     sub: String,
-    glyph: String,
+    icon_kind: String,
     opacity: f32,
     exiting: bool,
     _sub: Option<Subscription>,
@@ -1589,7 +1594,7 @@ impl OsdView {
         self.seq = st.seq;
         self.title = st.title.clone();
         self.sub = st.sub.clone();
-        self.glyph = st.glyph.clone();
+        self.icon_kind = st.icon_kind.clone();
         self.opacity = st.opacity;
         self.exiting = false;
     }
@@ -1609,15 +1614,16 @@ impl Render for OsdView {
         } else {
             theme::motion::BASE_MS
         });
-        let (accent, icon_name) = match self.glyph.as_str() {
-            "节" => (theme::tok::green(), gpui_kit::assets::IconName::BatteryCharging),
-            "衡" => (theme::tok::accent(), gpui_kit::assets::IconName::Gauge),
-            "兽" => (theme::tok::amber(), gpui_kit::assets::IconName::Zap),
-            "音" => (theme::tok::accent(), gpui_kit::assets::IconName::Volume2),
-            "麦" => (theme::tok::accent(), gpui_kit::assets::IconName::Mic),
-            "光" | "日" => (theme::tok::amber(), gpui_kit::assets::IconName::Sun),
-            "月" => (theme::tok::accent(), gpui_kit::assets::IconName::Moon),
-            "屏" => (theme::tok::accent(), gpui_kit::assets::IconName::Monitor),
+        let (accent, icon_name) = match self.icon_kind.as_str() {
+            "saving" => (theme::tok::green(), gpui_kit::assets::IconName::BatteryCharging),
+            "intelligent" => (theme::tok::accent(), gpui_kit::assets::IconName::Gauge),
+            "performance" => (theme::tok::amber(), gpui_kit::assets::IconName::Zap),
+            "sound" => (theme::tok::accent(), gpui_kit::assets::IconName::Volume2),
+            "mic" => (theme::tok::accent(), gpui_kit::assets::IconName::Mic),
+            "sun" => (theme::tok::amber(), gpui_kit::assets::IconName::Sun),
+            "moon" => (theme::tok::accent(), gpui_kit::assets::IconName::Moon),
+            "display" => (theme::tok::accent(), gpui_kit::assets::IconName::Monitor),
+            "power" => (theme::tok::amber(), gpui_kit::assets::IconName::BatteryCharging),
             _ => (theme::tok::accent(), gpui_kit::assets::IconName::SlidersHorizontal),
         };
         div()
@@ -1677,7 +1683,7 @@ impl Render for OsdView {
                 Animation::new(anim_dur).with_easing(ease_out_quint()),
                 move |el, d| {
                     let p = if exiting { 1.0 - d } else { d };
-                    el.opacity(p).mt(px((1.0 - p) * 6.0))
+                    el.opacity(p)
                 },
             )
     }
@@ -1701,8 +1707,60 @@ mod av_icon_asset_tests {
             (IconName::SlidersHorizontal, "personalize"),
         ];
         for (icon, mode) in icons {
-            let loaded = assets.load(icon.path().as_ref()).map(|data| data.is_some()).unwrap_or(false);
+            let loaded = assets
+                .load(icon.path().as_ref())
+                .map(|data| data.map(|b| !b.is_empty()).unwrap_or(false))
+                .unwrap_or(false);
             assert!(loaded, "missing registered SVG for Dolby mode {mode}");
+        }
+    }
+
+    #[test]
+    fn all_barq_icons_load_non_empty() {
+        let assets = CombinedAssets;
+        let icons = [
+            IconName::Zap,
+            IconName::Wifi,
+            IconName::Volume2,
+            IconName::Trash,
+            IconName::Monitor,
+            IconName::Gauge,
+            IconName::Activity,
+            IconName::Fan,
+            IconName::Thermometer,
+            IconName::Laptop,
+            IconName::Globe,
+            IconName::Shield,
+            IconName::HardDrive,
+            IconName::Copy,
+            IconName::Eye,
+            IconName::EyeOff,
+            IconName::Search,
+            IconName::ChevronLeft,
+            IconName::ChevronRight,
+            IconName::Minus,
+            IconName::Square,
+            IconName::X,
+            IconName::Check,
+            IconName::SlidersHorizontal,
+            IconName::Clapperboard,
+            IconName::Music,
+            IconName::Gamepad2,
+            IconName::Mic,
+            IconName::Moon,
+            IconName::Sun,
+            IconName::BatteryCharging,
+            IconName::Settings,
+            IconName::ExternalLink,
+        ];
+        for icon in icons {
+            let ok = assets
+                .load(icon.path().as_ref())
+                .ok()
+                .flatten()
+                .map(|b| !b.is_empty())
+                .unwrap_or(false);
+            assert!(ok, "Barq icon {:?} ({}) failed to load non-empty SVG", icon, icon.path());
         }
     }
 }

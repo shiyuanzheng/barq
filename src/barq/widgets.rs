@@ -125,28 +125,6 @@ pub fn status_badge(label: &str, color: Hsla) -> impl IntoElement {
         .child(label.to_string())
 }
 
-/// Inline pending indicator pill shown immediately on click during async hardware ops.
-pub fn pending_tag(label: &str) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .h(px(20.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(space::XS))
-        .px(px(space::SM))
-        .rounded(px(radius::XS))
-        .bg(tok::amber().alpha(0.12))
-        .border_1()
-        .border_color(tok::amber().alpha(0.32))
-        .font(mono_font())
-        .text_size(px(fs::META))
-        .line_height(px(lh::META))
-        .text_color(tok::amber())
-        .child(status_dot(tok::amber()))
-        .child(label.to_string())
-}
-
 pub fn row(
     border_top: bool,
     label: &str,
@@ -276,12 +254,6 @@ pub fn sect(title: &str, sub: &str, right: &str) -> impl IntoElement {
                     .child(right.to_string()),
             )
         })
-}
-
-/// refined-v2: ? icons are banned. Kept as a no-op spacer so legacy call
-/// sites compile; explanations belong in the row description line instead.
-pub fn help_icon(_tip: &str) -> impl IntoElement {
-    div().size(px(0.))
 }
 
 pub fn keycap(label: &str) -> impl IntoElement {

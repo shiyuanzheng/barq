@@ -11,7 +11,7 @@ use crate::barq::BarqApp;
 use crate::saver;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px, relative};
+use gpui_kit::{Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px, relative};
 use std::sync::{Arc, Mutex};
 
 pub fn page(
@@ -288,6 +288,7 @@ pub fn page(
                                         div()
                                             .flex()
                                             .items_center()
+                                            .justify_between()
                                             .gap(px(space::SM))
                                             .child(
                                                 div()
@@ -297,32 +298,85 @@ pub fn page(
                                                     .text_color(tok::muted())
                                                     .child("充电模式"),
                                             )
-                                            .child(help_icon(
-                                                "ThinkBook EnergyDrv 硬件仅支持此三档（无独立 80% 档）；ThinkBook 14 G4+ IAP 实测养护区间为 75–80%。",
-                                            )),
+                                            .child(
+                                                div()
+                                                    .text_size(px(fs::META))
+                                                    .line_height(px(lh::META))
+                                                    .text_color(tok::faint())
+                                                    .child("EnergyDrv 硬件三档"),
+                                            ),
                                     )
                                     .children(
                                         [
-                                            ("conservation", "养护 · 75–80%"),
-                                            ("normal", "常规 · 100%"),
-                                            ("rapid", "智能快充 · 快速补电"),
+                                            ("conservation", "养护模式", "75–80%"),
+                                            ("normal", "常规模式", "100%"),
+                                            ("rapid", "智能快充", "快速补电"),
                                         ]
                                         .into_iter()
-                                        .map(|(m, label)| {
+                                        .map(|(m, label, sub)| {
                                             let sn = snap_ch.clone();
                                             let sl = slow.clone();
-                                            pill(
-                                                format!("power-charge-{m}"),
-                                                label,
-                                                eff_charge == m,
-                                                snap.charge != "?",
-                                                cx.listener(move |_, _, _, cx| {
-                                                    if !is_pending(&sl, "charge") {
-                                                        actions::set_charge(m, &sn, &sl);
-                                                        cx.notify();
-                                                    }
-                                                }),
-                                            )
+                                            let selected = eff_charge == m;
+                                            let enabled = snap.charge != "?";
+                                            div()
+                                                .id(SharedString::from(format!("power-charge-{m}")))
+                                                .h(px(36.))
+                                                .px(px(space::MD))
+                                                .rounded(px(radius::SM))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(space::SM))
+                                                .bg(if selected { tok::wash_selected() } else { tok::inset() })
+                                                .when(selected, |d| d.shadow_xs())
+                                                .when(enabled, |d| {
+                                                    d.cursor_pointer()
+                                                        .hover(|s| s.bg(if selected { tok::accent().alpha(0.20) } else { tok::wash_hover() }))
+                                                        .active(|s| s.bg(tok::wash_pressed()))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(space::SM))
+                                                        .child(
+                                                            div()
+                                                                .size(px(12.))
+                                                                .rounded_full()
+                                                                .border_1()
+                                                                .border_color(if selected { tok::accent() } else { tok::faint().alpha(0.6) })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .when(selected, |d| {
+                                                                    d.child(div().size(px(6.)).rounded_full().bg(tok::accent()))
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(fs::BODY))
+                                                                .line_height(px(lh::BODY))
+                                                                .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                                                .text_color(if selected { tok::accent() } else if enabled { tok::text() } else { tok::disabled_text() })
+                                                                .child(label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font(mono_font())
+                                                        .text_size(px(fs::META))
+                                                        .line_height(px(lh::META))
+                                                        .text_color(if selected { tok::accent() } else { tok::faint() })
+                                                        .child(sub),
+                                                )
+                                                .when(enabled, |d| {
+                                                    d.on_click(cx.listener(move |_, _, _, cx| {
+                                                        if !is_pending(&sl, "charge") {
+                                                            actions::set_charge(m, &sn, &sl);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                })
                                         }),
                                     ),
                             )
@@ -543,7 +597,7 @@ fn hero_stat(label: &str, value: &str, val_color: gpui_kit::Hsla) -> impl IntoEl
 fn kpi_card(
     border_left: bool,
     label: &str,
-    tip: Option<&str>,
+    _tip: Option<&str>,
     value: &str,
     val_color: gpui_kit::Hsla,
     val_px: f32,
@@ -562,8 +616,7 @@ fn kpi_card(
                 .flex()
                 .items_center()
                 .gap(px(space::XS))
-                .child(div().text_size(px(fs::SUB)).line_height(px(lh::SUB)).text_color(tok::muted()).child(label.to_string()))
-                .when_some(tip, |d, t| d.child(help_icon(t))),
+                .child(div().text_size(px(fs::SUB)).line_height(px(lh::SUB)).text_color(tok::muted()).child(label.to_string())),
         )
         .child(
             div()

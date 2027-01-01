@@ -205,7 +205,7 @@ pub fn sensor_modal(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> Optio
                         Animation::new(anim_dur).with_easing(ease_out_quint()),
                         move |el, d| {
                             let p = if closing { 1.0 - d } else { d };
-                            el.opacity(p).mt(px((1.0 - p) * 10.0))
+                            el.opacity(p)
                         },
                     ),
             ),
@@ -523,7 +523,7 @@ pub fn speedtest_modal(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> Op
                         Animation::new(anim_dur).with_easing(ease_out_quint()),
                         move |el, d| {
                             let p = if closing { 1.0 - d } else { d };
-                            el.opacity(p).mt(px((1.0 - p) * 12.0))
+                            el.opacity(p)
                         },
                     ),
             ),
@@ -843,7 +843,7 @@ pub fn palette(
                         Animation::new(anim_dur).with_easing(ease_out_quint()),
                         move |el, d| {
                             let p = if closing { 1.0 - d } else { d };
-                            el.opacity(p).mt(px(-(1.0 - p) * 14.0))
+                            el.opacity(p)
                         },
                     ),
             ),

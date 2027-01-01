@@ -637,12 +637,11 @@ fn speedtest_dashboard(
                         .rounded(px(radius::SM))
                         .flex()
                         .items_center()
-                        .border_1()
-                        .border_color(if sel { tok::accent() } else { tok::border() })
                         .bg(if sel { tok::wash_selected() } else { tok::inset() })
+                        .when(sel, |d| d.shadow_xs())
                         .text_size(px(fs::META))
                         .line_height(px(lh::META))
-                        .text_color(if sel { tok::text() } else { tok::muted() })
+                        .text_color(if sel { tok::accent() } else { tok::muted() })
                         .when(!running, |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(tok::wash_hover()))
@@ -1025,8 +1024,7 @@ fn diagnostics_panel(
                             }
                             cx.notify();
                         }),
-                    ))
-                    .child(help_icon("重置 Winsock / TCP-IP 栈，完成后建议重启系统。")),
+                    )),
             )
         })
 }

@@ -1,5 +1,7 @@
 //! OSD state: borderless always-on-top pill, configurable duration/opacity/position,
-//! click-through & non-activating. Supports in-place updates on rapid triggers.
+//! click-through & non-activating. Uses semantic non-text `icon_kind` keys
+//! (never single-character Chinese glyphs) and auto-hides the desktop sensor
+//! OSD while the main window is visible unless `sensor_osd_always_top` is on.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -9,7 +11,9 @@ pub struct OsdState {
     pub seq: u64,
     pub title: String,
     pub sub: String,
-    pub glyph: String,
+    /// Semantic non-text icon key: "saving" | "intelligent" | "performance" |
+    /// "sound" | "mic" | "sun" | "moon" | "display" | "power" | "caps" | "default".
+    pub icon_kind: String,
     pub until: Instant,
     pub opacity: f32,
     pub position: String,
@@ -17,6 +21,45 @@ pub struct OsdState {
 
 static OSD: Mutex<Option<OsdState>> = Mutex::new(None);
 static OSD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Normalize either a semantic icon key or legacy single-char CLI glyph to a
+/// canonical non-text `icon_kind` key.
+pub fn normalize_icon_kind(raw: &str) -> &'static str {
+    match raw {
+        "saving" | "节" => "saving",
+        "intelligent" | "衡" => "intelligent",
+        "performance" | "geek" | "兽" => "performance",
+        "sound" | "音" => "sound",
+        "mic" | "麦" => "mic",
+        "sun" | "light" | "光" | "日" => "sun",
+        "moon" | "dark" | "月" => "moon",
+        "display" | "refresh" | "屏" => "display",
+        "power" | "battery" | "电" | "充" => "power",
+        "caps" | "A" | "a" => "caps",
+        _ => "default",
+    }
+}
+
+/// Map a performance mode key to its canonical non-text OSD `icon_kind`.
+pub fn mode_osd_icon(mode: &str) -> &'static str {
+    match mode {
+        "saving" => "saving",
+        "intelligent" => "intelligent",
+        "performance" | "geek" => "performance",
+        _ => "default",
+    }
+}
+
+/// Decide whether the desktop sensor OSD should be visible right now.
+/// By default (`always_top == false`), it hides while the main Barq window is
+/// open/visible so it never overlaps the top-right titlebar or cards.
+pub fn should_show_sensor_osd(
+    enabled: bool,
+    always_top: bool,
+    main_window_visible: bool,
+) -> bool {
+    enabled && (always_top || !main_window_visible)
+}
 
 /// Configured OSD display duration in milliseconds (default 1500ms, clamped 800..=5000ms).
 pub fn osd_duration_ms() -> u64 {
@@ -41,14 +84,14 @@ pub fn osd_position() -> String {
 }
 
 /// Queue an OSD (any thread) using current user settings.
-pub fn show(title: impl Into<String>, sub: impl Into<String>, glyph: impl Into<String>) {
+pub fn show(title: impl Into<String>, sub: impl Into<String>, icon_or_glyph: impl AsRef<str>) {
     let seq = OSD_SEQ.fetch_add(1, Ordering::Relaxed);
     let dur = Duration::from_millis(osd_duration_ms());
     *OSD.lock().unwrap_or_else(|e| e.into_inner()) = Some(OsdState {
         seq,
         title: title.into(),
         sub: sub.into(),
-        glyph: glyph.into(),
+        icon_kind: normalize_icon_kind(icon_or_glyph.as_ref()).into(),
         until: Instant::now() + dur,
         opacity: osd_opacity(),
         position: osd_position(),
@@ -64,7 +107,7 @@ pub fn show_preview() {
     } else {
         "外观与位置预览".to_string()
     };
-    show("均衡模式", format!("{power} · OSD 预览"), "衡");
+    show("均衡模式", format!("{power} · OSD 预览"), mode_osd_icon("intelligent"));
 }
 
 /// Whether an OSD is waiting to be shown/expired.
@@ -98,10 +141,10 @@ pub fn show_mode(mode: &str, ac: bool) {
     if !crate::settings::get_bool("osd", true) {
         return;
     }
-    let (name, glyph) = match mode {
-        "saving" => ("节能模式", "节"),
-        "intelligent" => ("均衡模式", "衡"),
-        "performance" => ("野兽模式", "兽"),
+    let name = match mode {
+        "saving" => "节能模式",
+        "intelligent" => "均衡模式",
+        "performance" | "geek" => "野兽模式",
         _ => return,
     };
     let pl1 = crate::monitor::pl1_watts();
@@ -111,13 +154,14 @@ pub fn show_mode(mode: &str, ac: bool) {
         "功耗上限 —".to_string()
     };
     let acs = if ac { "AC 接入" } else { "电池供电" };
-    show(name, format!("{power} · {acs}"), glyph);
+    show(name, format!("{power} · {acs}"), mode_osd_icon(mode));
 }
 
 /// Sensor OSD overlay configuration (independent of transient mode-switch OSD).
 #[derive(Clone, Debug)]
 pub struct SensorOsdConfig {
     pub enabled: bool,
+    pub always_top: bool,
     pub show_cpu_temp: bool,
     pub show_cpu_power: bool,
     pub show_cpu_load: bool,
@@ -131,6 +175,7 @@ pub fn sensor_osd_config() -> SensorOsdConfig {
     use crate::settings::get_bool;
     SensorOsdConfig {
         enabled: get_bool("sensor_osd_on", false),
+        always_top: get_bool("sensor_osd_always_top", false),
         show_cpu_temp: get_bool("sensor_osd_cpu_temp", true),
         show_cpu_power: get_bool("sensor_osd_cpu_power", true),
         show_cpu_load: get_bool("sensor_osd_cpu_load", true),
@@ -225,4 +270,27 @@ pub fn format_sensor_osd_items(mon: &crate::monitor::MonState) -> Vec<SensorOsdP
         out.push(SensorOsdPill { kind: "net", value: v, severity: 0, batt_pct: None });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensor_osd_hides_when_main_window_open_unless_always_top() {
+        assert!(!should_show_sensor_osd(false, true, false));
+        assert!(!should_show_sensor_osd(true, false, true));
+        assert!(should_show_sensor_osd(true, false, false));
+        assert!(should_show_sensor_osd(true, true, true));
+    }
+
+    #[test]
+    fn mode_osd_maps_to_non_text_icon_kinds() {
+        assert_eq!(mode_osd_icon("saving"), "saving");
+        assert_eq!(mode_osd_icon("intelligent"), "intelligent");
+        assert_eq!(mode_osd_icon("performance"), "performance");
+        assert_eq!(normalize_icon_kind("节"), "saving");
+        assert_eq!(normalize_icon_kind("衡"), "intelligent");
+        assert_eq!(normalize_icon_kind("兽"), "performance");
+    }
 }

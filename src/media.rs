@@ -1365,28 +1365,6 @@ pub fn denoise_set(on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Launch Lenovo PC Manager when installed on this machine (used for hardware
-/// features whose native driver/APO interface has not been reverse-engineered).
-pub fn open_lenovo_pcmanager() -> bool {
-    use std::os::windows::process::CommandExt;
-    let base = std::path::Path::new(r"C:\Program Files (x86)\Lenovo\PCManager");
-    if let Ok(entries) = std::fs::read_dir(base) {
-        for entry in entries.flatten() {
-            let p = entry.path().join("PCManager.exe");
-            if p.is_file() {
-                if Command::new(p).creation_flags(0x0800_0000).spawn().is_ok() {
-                    return true;
-                }
-            }
-        }
-    }
-    let fallback = base.join("PCManager.exe");
-    if fallback.is_file() {
-        return Command::new(fallback).creation_flags(0x0800_0000).spawn().is_ok();
-    }
-    false
-}
-
 // ---- Core Audio default microphone mute state (standard Windows MMDevice API) ----
 mod mic_audio {
     use std::ffi::c_void;
@@ -1419,9 +1397,39 @@ mod mic_audio {
     };
 
     const CLSCTX_ALL: u32 = 23;
+    const E_RENDER: u32 = 0;
     const E_CAPTURE: u32 = 1;
     const E_CONSOLE: u32 = 0;
+    const STGM_READ: u32 = 0;
+    const VT_LPWSTR: u16 = 31;
     const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+    #[repr(C)]
+    struct PropertyKey {
+        fmtid: Guid,
+        pid: u32,
+    }
+
+    // PKEY_Device_FriendlyName = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 14
+    const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+        fmtid: Guid {
+            d1: 0xA45C_254E,
+            d2: 0xDF1C,
+            d3: 0x4EFD,
+            d4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+        },
+        pid: 14,
+    };
+
+    #[repr(C)]
+    struct PropVariant {
+        vt: u16,
+        r1: u16,
+        r2: u16,
+        r3: u16,
+        ptr: *mut u16,
+        pad: usize,
+    }
 
     #[link(name = "ole32")]
     extern "system" {
@@ -1434,6 +1442,7 @@ mod mic_audio {
             riid: *const Guid,
             ppv: *mut *mut c_void,
         ) -> i32;
+        fn PropVariantClear(pvar: *mut PropVariant) -> i32;
     }
 
     unsafe fn release(obj: *mut c_void) {
@@ -1445,14 +1454,43 @@ mod mic_audio {
         f(obj);
     }
 
-    unsafe fn with_mic_endpoint<T, F>(f: F) -> Result<T, String>
+    unsafe fn read_friendly_name(device: *mut c_void) -> Option<String> {
+        let dev_vtbl = *(device as *const *const usize);
+        let open_ps: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*dev_vtbl.add(4));
+        let mut store: *mut c_void = std::ptr::null_mut();
+        if open_ps(device, STGM_READ, &mut store) < 0 || store.is_null() {
+            return None;
+        }
+        let ps_vtbl = *(store as *const *const usize);
+        let get_val: extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32 =
+            std::mem::transmute(*ps_vtbl.add(5));
+        let mut pv: PropVariant = std::mem::zeroed();
+        let hr = get_val(store, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv);
+        release(store);
+        let name = if hr >= 0 && pv.vt == VT_LPWSTR && !pv.ptr.is_null() {
+            let mut len = 0usize;
+            while *pv.ptr.add(len) != 0 && len < 256 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(pv.ptr, len);
+            let s = String::from_utf16_lossy(slice).trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        } else {
+            None
+        };
+        let _ = PropVariantClear(&mut pv);
+        name
+    }
+
+    unsafe fn with_endpoint<T, F>(flow: u32, f: F) -> Result<T, String>
     where
-        F: FnOnce(*mut c_void) -> Result<T, String>,
+        F: FnOnce(*mut c_void, Option<String>) -> Result<T, String>,
     {
         let hr_init = CoInitializeEx(std::ptr::null_mut(), 0);
         let need_uninit = hr_init == 0 || hr_init == 1;
         if !need_uninit && hr_init != RPC_E_CHANGED_MODE {
-            return Err(format!("CoInitializeEx hr=0x{:08X}", hr_init as u32));
+            return Err("初始化 Windows 音频组件失败".into());
         }
 
         let mut enumerator: *mut c_void = std::ptr::null_mut();
@@ -1467,21 +1505,27 @@ mod mic_audio {
             if need_uninit {
                 CoUninitialize();
             }
-            return Err(format!("MMDeviceEnumerator hr=0x{:08X}", hr as u32));
+            return Err("音频设备枚举器初始化失败".into());
         }
 
         let mut device: *mut c_void = std::ptr::null_mut();
         let enum_vtbl = *(enumerator as *const *const usize);
         let get_default: extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 =
             std::mem::transmute(*enum_vtbl.add(4));
-        let hr = get_default(enumerator, E_CAPTURE, E_CONSOLE, &mut device);
+        let hr = get_default(enumerator, flow, E_CONSOLE, &mut device);
         release(enumerator);
         if hr < 0 || device.is_null() {
             if need_uninit {
                 CoUninitialize();
             }
-            return Err(format!("未找到默认麦克风 hr=0x{:08X}", hr as u32));
+            return Err(if flow == E_RENDER {
+                "未检测到默认音频输出设备".into()
+            } else {
+                "未检测到默认音频输入设备".into()
+            });
         }
+
+        let friendly = read_friendly_name(device);
 
         let mut ep_vol: *mut c_void = std::ptr::null_mut();
         let dev_vtbl = *(device as *const *const usize);
@@ -1504,10 +1548,10 @@ mod mic_audio {
             if need_uninit {
                 CoUninitialize();
             }
-            return Err(format!("IAudioEndpointVolume 激活失败 hr=0x{:08X}", hr as u32));
+            return Err("无法访问设备音量控制接口".into());
         }
 
-        let res = f(ep_vol);
+        let res = f(ep_vol, friendly);
         release(ep_vol);
         if need_uninit {
             CoUninitialize();
@@ -1515,35 +1559,62 @@ mod mic_audio {
         res
     }
 
-    pub fn get_mute() -> Option<bool> {
+    pub fn get_endpoint_state(flow: u32) -> Option<super::AudioEndpointState> {
         unsafe {
-            with_mic_endpoint(|ep| {
+            with_endpoint(flow, |ep, friendly| {
                 let vtbl = *(ep as *const *const usize);
+                let get_vol: extern "system" fn(*mut c_void, *mut f32) -> i32 =
+                    std::mem::transmute(*vtbl.add(9));
                 let get_m: extern "system" fn(*mut c_void, *mut i32) -> i32 =
                     std::mem::transmute(*vtbl.add(15));
+                let mut scalar = 0.0f32;
                 let mut m = 0i32;
-                let hr = get_m(ep, &mut m);
-                if hr < 0 {
-                    return Err(format!("GetMute hr=0x{:08X}", hr as u32));
+                if get_vol(ep, &mut scalar) < 0 {
+                    return Err("读取音量失败".into());
                 }
-                Ok(m != 0)
+                if get_m(ep, &mut m) < 0 {
+                    return Err("读取静音状态失败".into());
+                }
+                let pct = (scalar.clamp(0.0, 1.0) * 100.0).round() as u8;
+                Ok(super::AudioEndpointState {
+                    name: friendly.unwrap_or_else(|| {
+                        if flow == E_RENDER { "默认扬声器".into() } else { "默认麦克风".into() }
+                    }),
+                    volume_pct: pct,
+                    muted: m != 0,
+                })
             })
             .ok()
         }
     }
 
-    pub fn set_mute(mute: bool) -> Result<(), String> {
-        let prev = get_mute();
+    pub fn set_endpoint_volume(flow: u32, pct: u8) -> Result<(), String> {
+        let clamped = super::clamp_volume_pct(pct);
+        let scalar = (clamped as f32) / 100.0;
         unsafe {
-            with_mic_endpoint(|ep| {
+            with_endpoint(flow, |ep, _| {
+                let vtbl = *(ep as *const *const usize);
+                let set_vol: extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
+                    std::mem::transmute(*vtbl.add(7));
+                if set_vol(ep, scalar, std::ptr::null()) < 0 {
+                    return Err("写入系统音量失败".into());
+                }
+                Ok(())
+            })
+        }
+    }
+
+    pub fn set_endpoint_mute(flow: u32, mute: bool) -> Result<(), String> {
+        let prev = get_endpoint_state(flow).map(|s| s.muted);
+        unsafe {
+            with_endpoint(flow, |ep, _| {
                 let vtbl = *(ep as *const *const usize);
                 let set_m: extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
                     std::mem::transmute(*vtbl.add(14));
                 let get_m: extern "system" fn(*mut c_void, *mut i32) -> i32 =
                     std::mem::transmute(*vtbl.add(15));
-                let hr = set_m(ep, if mute { 1 } else { 0 }, std::ptr::null());
-                if hr < 0 {
-                    return Err(format!("SetMute 失败 hr=0x{:08X}", hr as u32));
+                if set_m(ep, if mute { 1 } else { 0 }, std::ptr::null()) < 0 {
+                    return Err("设置系统静音状态失败".into());
                 }
                 let mut cur = 0i32;
                 let hr2 = get_m(ep, &mut cur);
@@ -1551,12 +1622,78 @@ mod mic_audio {
                     if let Some(p) = prev {
                         let _ = set_m(ep, if p { 1 } else { 0 }, std::ptr::null());
                     }
-                    return Err("麦克风静音写入后回读不一致（已尝试恢复原状态）".into());
+                    return Err("静音写入后回读不一致（已尝试恢复原状态）".into());
                 }
                 Ok(())
             })
         }
     }
+
+    pub fn get_mute() -> Option<bool> {
+        get_endpoint_state(E_CAPTURE).map(|s| s.muted)
+    }
+
+    pub fn set_mute(mute: bool) -> Result<(), String> {
+        set_endpoint_mute(E_CAPTURE, mute)
+    }
+
+    pub fn output_state() -> Option<super::AudioEndpointState> {
+        get_endpoint_state(E_RENDER)
+    }
+
+    pub fn input_state() -> Option<super::AudioEndpointState> {
+        get_endpoint_state(E_CAPTURE)
+    }
+
+    pub fn set_output_volume(pct: u8) -> Result<(), String> {
+        set_endpoint_volume(E_RENDER, pct)
+    }
+
+    pub fn set_input_volume(pct: u8) -> Result<(), String> {
+        set_endpoint_volume(E_CAPTURE, pct)
+    }
+
+    pub fn set_output_mute(mute: bool) -> Result<(), String> {
+        set_endpoint_mute(E_RENDER, mute)
+    }
+}
+
+/// Live Core Audio default endpoint state (friendly name + 0..=100 volume + mute).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioEndpointState {
+    pub name: String,
+    pub volume_pct: u8,
+    pub muted: bool,
+}
+
+#[inline]
+pub fn clamp_volume_pct(pct: u8) -> u8 {
+    pct.min(100)
+}
+
+/// Read default render (output) endpoint friendly name, volume (0..=100), and mute state.
+pub fn default_output_state() -> Option<AudioEndpointState> {
+    mic_audio::output_state()
+}
+
+/// Read default capture (input) endpoint friendly name, volume (0..=100), and mute state.
+pub fn default_input_state() -> Option<AudioEndpointState> {
+    mic_audio::input_state()
+}
+
+/// Set default output volume (0..=100).
+pub fn set_default_output_volume(pct: u8) -> Result<(), String> {
+    mic_audio::set_output_volume(pct)
+}
+
+/// Set default input (microphone) volume (0..=100).
+pub fn set_default_input_volume(pct: u8) -> Result<(), String> {
+    mic_audio::set_input_volume(pct)
+}
+
+/// Set default output mute state with readback verification and rollback.
+pub fn set_default_output_muted(mute: bool) -> Result<(), String> {
+    mic_audio::set_output_mute(mute)
 }
 
 /// Read default capture endpoint mute state (`Some(true)` = muted, `None` = no mic).
@@ -1567,6 +1704,19 @@ pub fn mic_muted() -> Option<bool> {
 /// Set default capture endpoint mute state with read-back verification and rollback.
 pub fn set_mic_muted(mute: bool) -> Result<(), String> {
     mic_audio::set_mute(mute)
+}
+
+#[cfg(test)]
+mod audio_volume_tests {
+    use super::clamp_volume_pct;
+
+    #[test]
+    fn volume_pct_clamps_to_0_100() {
+        assert_eq!(clamp_volume_pct(0), 0);
+        assert_eq!(clamp_volume_pct(65), 65);
+        assert_eq!(clamp_volume_pct(100), 100);
+        assert_eq!(clamp_volume_pct(250), 100);
+    }
 }
 
 #[cfg(test)]

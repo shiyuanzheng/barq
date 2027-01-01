@@ -483,3 +483,65 @@ fn probe_lenovo_battery_ext() -> (Option<f32>, Option<String>, Option<String>) {
     let first_use = decode_smbus_date(out[17], out[18]);
     (temp_c, mfg, first_use)
 }
+
+/// Update session battery min/max power extremes while rejecting non-finite
+/// values, physically implausible readings (`|w| > 150W` or outside laptop
+/// `-55..=110W`), and single-tick EC/SMBus transient spikes (`|w - prev| > 20W`).
+pub fn update_battery_power_extremes(
+    min_w: &mut Option<f32>,
+    max_w: &mut Option<f32>,
+    last_w: &mut Option<f32>,
+    sample_w: f32,
+) {
+    if !sample_w.is_finite() || sample_w.abs() > 150.0 {
+        return;
+    }
+    if !(-55.0..=110.0).contains(&sample_w) {
+        return;
+    }
+    if let Some(prev) = *last_w {
+        if (sample_w - prev).abs() <= 20.0 {
+            *min_w = Some(min_w.map_or(sample_w, |m| m.min(sample_w)));
+            *max_w = Some(max_w.map_or(sample_w, |m| m.max(sample_w)));
+        }
+    }
+    *last_w = Some(sample_w);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_battery_power_extremes;
+
+    #[test]
+    fn battery_power_extremes_filter_nan_outliers_and_spikes() {
+        let mut min_w = None;
+        let mut max_w = None;
+        let mut last_w = None;
+
+        // Non-finite and physically implausible readings are ignored
+        update_battery_power_extremes(&mut min_w, &mut max_w, &mut last_w, f32::NAN);
+        update_battery_power_extremes(&mut min_w, &mut max_w, &mut last_w, f32::INFINITY);
+        update_battery_power_extremes(&mut min_w, &mut max_w, &mut last_w, -200.0);
+        update_battery_power_extremes(&mut min_w, &mut max_w, &mut last_w, 180.0);
+        assert_eq!(min_w, None);
+        assert_eq!(max_w, None);
+
+        // First plausible sample seeds continuity; second corroborates
+        update_battery_power_extremes(&mut min_w, &mut max_w, &mut last_w, -12.0);
+        update_battery_power_extremes(&mut min_w, &mut max_w, &mut last_w, -14.5);
+        assert_eq!(min_w, Some(-14.5));
+        assert_eq!(max_w, Some(-14.5));
+
+        // Single-tick transient glitch (-60.5W out of laptop range, and -42W sudden jump)
+        update_battery_power_extremes(&mut min_w, &mut max_w, &mut last_w, -60.5);
+        update_battery_power_extremes(&mut min_w, &mut max_w, &mut last_w, -42.0);
+        assert_eq!(min_w, Some(-14.5));
+        assert_eq!(max_w, Some(-14.5));
+
+        // Return to normal charging corroborated over 2 ticks
+        update_battery_power_extremes(&mut min_w, &mut max_w, &mut last_w, 28.0);
+        update_battery_power_extremes(&mut min_w, &mut max_w, &mut last_w, 30.5);
+        assert_eq!(min_w, Some(-14.5));
+        assert_eq!(max_w, Some(30.5));
+    }
+}

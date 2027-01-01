@@ -12,6 +12,32 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+type CachedAudio = (
+    Instant,
+    Option<media::AudioEndpointState>,
+    Option<media::AudioEndpointState>,
+);
+
+static AUDIO_CACHE: Mutex<Option<CachedAudio>> = Mutex::new(None);
+
+fn cached_audio_endpoints() -> (Option<media::AudioEndpointState>, Option<media::AudioEndpointState>) {
+    const TTL: Duration = Duration::from_secs(1);
+    if let Some((at, ref out_ep, ref in_ep)) = *AUDIO_CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
+        if at.elapsed() < TTL {
+            return (out_ep.clone(), in_ep.clone());
+        }
+    }
+    let out_ep = media::default_output_state();
+    let in_ep = media::default_input_state();
+    *AUDIO_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), out_ep.clone(), in_ep.clone()));
+    (out_ep, in_ep)
+}
+
+fn invalidate_audio_cache() {
+    *AUDIO_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 fn profile_desc(p: &str) -> &'static str {
     match p {
@@ -240,27 +266,129 @@ pub fn page(
                         })),
                 ),
         )
-        .child(sect("显示与扬声器", "", ""))
-        .child(
+        .child(sect("系统音频设备", "Windows Core Audio 实时同步", ""))
+        .child({
+            let (out_ep, in_ep) = cached_audio_endpoints();
+            let out_desc = out_ep
+                .as_ref()
+                .map(|e| format!("当前设备：{}", e.name))
+                .unwrap_or_else(|| "未检测到默认音频输出设备".into());
+            let in_desc = in_ep
+                .as_ref()
+                .map(|e| format!("当前设备：{}", e.name))
+                .unwrap_or_else(|| "未检测到默认音频输入设备".into());
+            let out_muted = out_ep.as_ref().map(|e| e.muted);
+            let in_muted_eff = mic_muted.or_else(|| in_ep.as_ref().map(|e| e.muted));
+
             rows()
                 .child(row_desc(
-                    "超级分辨率",
-                    Some("由 Intel 显卡控制中心管理（视频页开启）"),
-                    if snap.vsr_avail {
-                        btn(
-                            "av-open-intel",
-                            "打开 Intel 显卡控制中心",
-                            false,
-                            true,
-                            |_, _, _| {
-                                media::open_intel_graphics();
-                            },
-                        )
-                        .into_any_element()
-                    } else {
-                        row_val("本机不支持").into_any_element()
+                    "默认输出设备",
+                    Some(out_desc.as_str()),
+                    match (out_ep, out_muted) {
+                        (Some(ep), Some(muted)) => div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::MD))
+                            .child(range_slider(
+                                "av-out-vol-sl",
+                                0,
+                                100,
+                                5,
+                                ep.volume_pct as u64,
+                                "%",
+                                true,
+                                cx,
+                                move |v, cx| {
+                                    let _ = media::set_default_output_volume(v as u8);
+                                    invalidate_audio_cache();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::XS))
+                                    .child(status_dot(if muted { tok::amber() } else { tok::green() }))
+                                    .child(row_val(if muted { "已静音" } else { "已开启" }))
+                                    .child(barq_switch(
+                                        "av-out-mute-sw",
+                                        !muted,
+                                        false,
+                                        tok::accent_fill(),
+                                        cx.listener(move |_, _, _, cx| {
+                                            let cur = media::default_output_state().map(|s| s.muted).unwrap_or(false);
+                                            let _ = media::set_default_output_muted(!cur);
+                                            invalidate_audio_cache();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .into_any_element(),
+                        _ => row_val("未检测到设备").into_any_element(),
                     },
                 ))
+                .child(row_desc(
+                    "默认输入设备（麦克风）",
+                    Some(in_desc.as_str()),
+                    match (in_ep, in_muted_eff) {
+                        (Some(ep), Some(muted)) => div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::MD))
+                            .child(range_slider(
+                                "av-in-vol-sl",
+                                0,
+                                100,
+                                5,
+                                ep.volume_pct as u64,
+                                "%",
+                                true,
+                                cx,
+                                move |v, cx| {
+                                    let _ = media::set_default_input_volume(v as u8);
+                                    invalidate_audio_cache();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::XS))
+                                    .child(status_dot(if muted { tok::amber() } else { tok::green() }))
+                                    .child(row_val(if muted { "已静音" } else { "已开启" }))
+                                    .child(barq_switch(
+                                        "av-mic-mute-sw",
+                                        !muted,
+                                        false,
+                                        tok::accent_fill(),
+                                        cx.listener(move |_, _, _, cx| {
+                                            if !is_pending(&slow_mic, "mic_muted") {
+                                                let cur = effective_bool(
+                                                    &slow_mic,
+                                                    "mic_muted",
+                                                    snap_mic
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner())
+                                                        .mic_muted
+                                                        .unwrap_or(false),
+                                                );
+                                                actions::set_mic_muted(!cur, &snap_mic, &slow_mic);
+                                                invalidate_audio_cache();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )),
+                            )
+                            .into_any_element(),
+                        _ => row_val("未检测到默认麦克风").into_any_element(),
+                    },
+                ))
+        })
+        .child(sect("显示与音频增强", "", ""))
+        .child(
+            rows()
                 .child(row_desc(
                     "扬声器降噪",
                     Some("关闭系统音频增强 · 切换会重启音频服务约 1 秒"),
@@ -283,38 +411,21 @@ pub fn page(
                     ),
                 ))
                 .child(row_desc(
-                    "系统麦克风",
-                    Some("同步系统默认麦克风（Core Audio），与键盘静音键联动并触发 OSD"),
-                    match mic_muted {
-                        Some(muted) => div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::SM))
-                            .child(status_dot(if muted { tok::amber() } else { tok::green() }))
-                            .child(row_val(if muted { "已静音" } else { "已开启" }))
-                            .child(barq_switch(
-                                "av-mic-mute-sw",
-                                !muted,
-                                false,
-                                tok::accent_fill(),
-                                cx.listener(move |_, _, _, cx| {
-                                    if !is_pending(&slow_mic, "mic_muted") {
-                                        let cur = effective_bool(
-                                            &slow_mic,
-                                            "mic_muted",
-                                            snap_mic
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .mic_muted
-                                                .unwrap_or(false),
-                                        );
-                                        actions::set_mic_muted(!cur, &snap_mic, &slow_mic);
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                            .into_any_element(),
-                        None => row_val("未检测到默认麦克风").into_any_element(),
+                    "超级分辨率",
+                    Some("由 Intel 显卡控制中心管理（视频页开启）"),
+                    if snap.vsr_avail {
+                        btn(
+                            "av-open-intel",
+                            "打开 Intel 显卡控制中心",
+                            false,
+                            true,
+                            |_, _, _| {
+                                media::open_intel_graphics();
+                            },
+                        )
+                        .into_any_element()
+                    } else {
+                        row_val("本机不支持").into_any_element()
                     },
                 )),
         )

@@ -165,14 +165,17 @@ pub(super) fn regular_tab(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) ->
         })
         // Full-width checklist (checkbox on far left, explicit expand chevron)
         .child(match &scan {
-            None => inset_rows()
-                .child(row(
-                    false,
-                    if scanning { "扫描中…" } else { "点击「开始扫描」检查常规可清理项" },
-                    None,
-                    row_val("—"),
-                ))
-                .into_any_element(),
+            None => empty_state(
+                IconName::Trash,
+                if scanning { "扫描中…" } else { "尚未扫描常规可清理项" },
+                if scanning {
+                    "正在检测临时文件与缓存目录，请稍候。"
+                } else {
+                    "点击右上角「开始扫描」，所有清理仅移至回收站。"
+                },
+                None,
+            )
+            .into_any_element(),
             Some(cats) => inset_rows()
                 .children(cats.iter().enumerate().map(|(i, c)| {
                     let cid = c.id;
@@ -272,14 +275,18 @@ pub(super) fn regular_tab(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) ->
                                 } else {
                                     div().size(px(22.)).flex_shrink_0().into_any_element()
                                 })
-                                // 3. Category dot + title + group + badges
-                                .child(
-                                    div()
-                                        .size(px(7.))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(cat_color(i)),
-                                )
+                                // 3. Linear category icon + title + group + badges
+                                .child({
+                                    let icon = match c.group {
+                                        "浏览器" => IconName::Globe,
+                                        "系统" => IconName::Shield,
+                                        "回收站" => IconName::Trash,
+                                        _ => IconName::HardDrive,
+                                    };
+                                    Icon::new(icon)
+                                        .size(px(14.))
+                                        .text_color(if has_paths { cat_color(i) } else { tok::faint() })
+                                })
                                 .child(
                                     div()
                                         .min_w_0()
@@ -401,7 +408,7 @@ pub(super) fn regular_tab(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) ->
                                         SharedString::from(format!("clean-exp-anim-{cid}")),
                                         Animation::new(theme::motion::dur(theme::motion::FAST_MS))
                                             .with_easing(ease_out_quint()),
-                                        |el, d| el.opacity(d).mt(px((1.0 - d) * -4.0)),
+                                        |el, d| el.opacity(d),
                                     ),
                             )
                         })

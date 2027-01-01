@@ -1448,7 +1448,7 @@ pub fn scan_catalog() -> Result<CatalogScanResult, String> {
 
     let (os_tag, catalog_xml, used_fallback) = if is_win11 {
         let url = format!("https://download.lenovo.com/catalog/{mtm}_Win11.xml");
-        let xml = curl_text(&url, 15)?;
+        let xml = curl_text(&url, 15).map_err(|e| sanitize_catalog_error(&e))?;
         ("Win11".to_string(), xml, false)
     } else {
         let u10 = format!("https://download.lenovo.com/catalog/{mtm}_Win10.xml");
@@ -1456,7 +1456,7 @@ pub fn scan_catalog() -> Result<CatalogScanResult, String> {
             Ok(xml) if xml.contains("<location>") => ("Win10".to_string(), xml, false),
             _ => {
                 let u11 = format!("https://download.lenovo.com/catalog/{mtm}_Win11.xml");
-                let xml = curl_text(&u11, 15)?;
+                let xml = curl_text(&u11, 15).map_err(|e| sanitize_catalog_error(&e))?;
                 ("Win11 (兼容回退)".to_string(), xml, true)
             }
         }
@@ -1610,7 +1610,7 @@ mod tests {
     use super::{
         InstalledDriver, RuleStatus, SysContext, cmp_versions, extract_mtm,
         matches_bios_level, matches_build_rule, matches_version_rule, normalize_driver_date,
-        parse_descriptor_entry,
+        parse_descriptor_entry, sanitize_catalog_error,
     };
 
     #[test]
@@ -1810,4 +1810,44 @@ mod tests {
         assert_eq!(e.status, RuleStatus::NotApplicable);
         assert!(!e.can_install_individually());
     }
+
+    #[test]
+    fn sanitize_catalog_error_hides_rust_debug_codes() {
+        let msg = sanitize_catalog_error("HTTP 请求失败 (code=Some(22)): 21CX_Win11.xml");
+        assert!(!msg.contains("Some("), "leaked Debug Option: {msg}");
+        assert!(!msg.contains("code="), "leaked raw code=: {msg}");
+        assert!(msg.contains("重试") || msg.contains("目录"));
+
+        let timeout = sanitize_catalog_error("curl timeout (code=Some(28))");
+        assert!(!timeout.contains("Some("));
+        assert!(timeout.contains("超时"));
+
+        let dns = sanitize_catalog_error("Could not resolve host (code=Some(6))");
+        assert!(!dns.contains("Some("));
+        assert!(dns.contains("网络") || dns.contains("解析"));
+    }
+}
+
+/// Convert raw curl/HTTP/Win32 errors into clean Chinese user-facing copy
+/// without leaking Rust Debug formatting such as `code=Some(22)`.
+pub fn sanitize_catalog_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("some(22)") || lower.contains("404") || lower.contains("403") {
+        return "Lenovo 公共驱动目录暂不可访问（服务器返回 404/403），请稍后点击重试，或检查本机 MTM 型号目录。"
+            .into();
+    }
+    if lower.contains("some(28)") || lower.contains("timeout") || lower.contains("timed out") {
+        return "连接 Lenovo 驱动目录超时，请检查网络或代理设置后重试。".into();
+    }
+    if lower.contains("some(6)")
+        || lower.contains("some(7)")
+        || lower.contains("resolve")
+        || lower.contains("connect")
+    {
+        return "无法连接 Lenovo 驱动服务器（域名解析或网络连接失败），请检查网络后重试。".into();
+    }
+    if lower.contains("code=") || lower.contains("some(") || lower.contains("none") {
+        return "获取 Lenovo 驱动目录失败，请稍后重试。".into();
+    }
+    raw.trim().to_string()
 }

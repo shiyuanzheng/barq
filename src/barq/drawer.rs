@@ -230,7 +230,7 @@ pub fn draw(
                         Animation::new(anim_dur).with_easing(ease_out_quint()),
                         move |el, d| {
                             let p = if closing { 1.0 - d } else { d };
-                            el.opacity(p).mr(px(-(1.0 - p) * 20.0))
+                            el.opacity(p)
                         },
                     ),
             ),

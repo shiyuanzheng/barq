@@ -4,13 +4,16 @@
 //! - ThinkBook hardware controls (Flip-to-Boot, FnLock, Keyboard Backlight, Smart Saver)
 use crate::barq::actions;
 use crate::barq::state::*;
-use crate::barq::theme::{fs, lh, mono_font, space, tok};
+use crate::barq::theme::{apply_theme, apply_window_backdrop, fs, lh, mono_font, radius, space, tok};
 use crate::barq::widgets::*;
 use crate::barq::BarqApp;
 use crate::display::{self, EyeCareMode};
+use crate::events::{self, Level};
+use crate::light_switch::{self as ls, CITY_PRESETS, HotkeyPreset, ScheduleMode, TargetScope};
+use crate::tray;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::{Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use gpui_kit::{Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
 use std::sync::{Arc, Mutex};
 
 pub fn page(
@@ -485,6 +488,288 @@ pub fn page(
         .child(sect("显示与护眼", "原生 Win32 刷新率与 Gamma 色温", ""))
         .child(refresh_panel)
         .child(eyecare_panel)
+        .child(sect("系统主题自动切换", "系统级全局浅/深色调度（独立于 Barq 外观，主窗口关闭依然生效）", ""))
+        .child(light_switch_panel(cx))
         .child(sect("机身硬件开关", "UEFI 与 EnergyDrv 硬件写入", ""))
         .child(hw_controls)
+}
+
+fn light_switch_panel(cx: &mut Context<BarqApp>) -> impl IntoElement {
+    let enabled = ls::is_enabled();
+    let mode = ls::schedule_mode();
+    let scope = ls::target_scope();
+    let hk = ls::hotkey_preset();
+    let hk_err = ls::hotkey_status();
+    let sys_dark = ls::is_scope_dark(scope);
+    let pt = ls::detect_powertoys_light_switch();
+    let nl_avail = ls::probe_night_light_active().is_some();
+    let summary = ls::schedule_summary();
+    let barq_follows_system = crate::settings::get("theme").as_deref() == Some("system");
+
+    const LIGHT_STEPS: [&str; 11] = [
+        "05:00", "05:30", "06:00", "06:30", "07:00", "07:30", "08:00", "08:30", "09:00", "09:30", "10:00",
+    ];
+    const DARK_STEPS: [&str; 15] = [
+        "16:00", "16:30", "17:00", "17:30", "18:00", "18:30", "19:00", "19:30", "20:00", "20:30", "21:00", "21:30", "22:00", "22:30", "23:00",
+    ];
+    const OFF_STEPS: [&str; 9] = ["-60m", "-45m", "-30m", "-15m", "0m", "+15m", "+30m", "+45m", "+60m"];
+
+    let light_idx = (((ls::light_start_min() - 300) / 30).clamp(0, 10)) as usize;
+    let dark_idx = (((ls::dark_start_min() - 960) / 30).clamp(0, 14)) as usize;
+    let sr_off_idx = (((ls::sunrise_offset_min() + 60) / 15).clamp(0, 8)) as usize;
+    let ss_off_idx = (((ls::sunset_offset_min() + 60) / 15).clamp(0, 8)) as usize;
+    let cur_city = ls::city_idx();
+
+    let mut body = panel();
+
+    if pt.light_switch_enabled {
+        body = body.child(
+            div()
+                .mx(px(space::LG))
+                .mt(px(space::MD))
+                .px(px(space::MD))
+                .py(px(space::SM))
+                .rounded(px(radius::SM))
+                .bg(tok::amber().alpha(0.12))
+                .text_size(px(fs::META))
+                .line_height(px(lh::META))
+                .text_color(tok::amber())
+                .child("检测到 PowerToys Light Switch 处于开启状态。同时启用可能导致系统主题互相覆盖，建议仅保留其一。"),
+        );
+    }
+
+    if enabled && !barq_follows_system {
+        body = body.child(
+            div()
+                .mx(px(space::LG))
+                .mt(px(space::SM))
+                .px(px(space::MD))
+                .py(px(space::XS))
+                .rounded(px(radius::SM))
+                .bg(tok::inset())
+                .text_size(px(fs::META))
+                .line_height(px(lh::META))
+                .text_color(tok::muted())
+                .child("提示：Barq 自身主题当前固定在浅/深色；如需 Barq 同步跟随系统变化，请在「设置 → 外观」选择「跟随系统」。"),
+        );
+    }
+
+    body = body.child(row_desc(
+        "系统浅深色自动切换",
+        Some("由后台守护进程定时执行，开机/唤醒自动校准，写入 Personalize 并广播回读验证。"),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .child(
+                div()
+                    .id("ls-manual-toggle")
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(px(radius::SM))
+                    .bg(tok::inset())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tok::wash_hover()))
+                    .active(|s| s.bg(tok::wash_pressed()))
+                    .child(
+                        Icon::new(if sys_dark { IconName::Moon } else { IconName::Sun })
+                            .size(px(13.))
+                            .text_color(if sys_dark { tok::accent() } else { tok::amber() }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(fs::META))
+                            .line_height(px(lh::META))
+                            .text_color(tok::text())
+                            .child(if sys_dark { "切至浅色" } else { "切至深色" }),
+                    )
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        let _ = ls::toggle_manual("devices");
+                        apply_theme(cx);
+                        apply_window_backdrop(window);
+                        cx.notify();
+                    })),
+            )
+            .child(barq_switch(
+                "ls-enable-sw",
+                enabled,
+                false,
+                tok::accent_fill(),
+                cx.listener(|_, _, _, cx| {
+                    let next = !ls::is_enabled();
+                    ls::set_enabled(next);
+                    events::log(Level::Info, "ui", format!("light_switch: enabled = {next}"));
+                    tray::sync_light_switch_daemon();
+                    cx.notify();
+                }),
+            )),
+    ));
+
+    body = body.child(row_desc(
+        "切换范围",
+        Some("控制写入 AppsUseLightTheme（应用）与 SystemUsesLightTheme（任务栏/系统）。"),
+        seg("ls-scope-seg", &["应用与系统", "仅应用", "仅系统"], scope.idx(), cx, |i, cx| {
+            let sc = TargetScope::from_idx(i);
+            ls::set_target_scope(sc);
+            events::log(Level::Info, "ui", format!("light_switch: scope = {}", sc.as_str()));
+            tray::sync_light_switch_daemon();
+            cx.notify();
+        }),
+    ));
+
+    body = body.child(row_desc(
+        "切换方式",
+        Some(summary.as_str()),
+        seg(
+            "ls-mode-seg",
+            &["固定时间", "日出日落", "跟随夜间模式"],
+            mode.idx(),
+            cx,
+            |i, cx| {
+                let m = ScheduleMode::from_idx(i);
+                ls::set_schedule_mode(m);
+                events::log(Level::Info, "ui", format!("light_switch: mode = {}", m.as_str()));
+                tray::sync_light_switch_daemon();
+                cx.notify();
+            },
+        ),
+    ));
+
+    match mode {
+        ScheduleMode::Fixed => {
+            body = body
+                .child(row_desc(
+                    "浅色开始时间",
+                    Some("每日切换到浅色主题的时刻（30 分钟步进）。"),
+                    step_slider("ls-light-time", &LIGHT_STEPS, light_idx, true, cx, |i, cx| {
+                        ls::set_light_start_min(300 + (i as i32) * 30);
+                        tray::sync_light_switch_daemon();
+                        cx.notify();
+                    }),
+                ))
+                .child(row_desc(
+                    "深色开始时间",
+                    Some("每日切换到深色主题的时刻（支持跨午夜，手动切换保持至下一边界）。"),
+                    step_slider("ls-dark-time", &DARK_STEPS, dark_idx, true, cx, |i, cx| {
+                        ls::set_dark_start_min(960 + (i as i32) * 30);
+                        tray::sync_light_switch_daemon();
+                        cx.notify();
+                    }),
+                ));
+        }
+        ScheduleMode::Sun => {
+            body = body
+                .child(
+                    div()
+                        .border_b_1()
+                        .border_color(tok::border())
+                        .px(px(space::LG))
+                        .py(px(space::MD))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::SM))
+                        .child(
+                            div()
+                                .text_size(px(fs::BODY))
+                                .line_height(px(lh::BODY))
+                                .text_color(tok::text())
+                                .child("日出日落参考位置（纯离线 NOAA 算法）"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(CITY_PRESETS.iter().enumerate().map(|(i, (_, label, _, _))| {
+                                    choice_chip(
+                                        SharedString::from(format!("ls-city-{i}")),
+                                        *label,
+                                        i == cur_city,
+                                        true,
+                                        cx,
+                                        move |cx| {
+                                            ls::set_city_idx(i);
+                                            tray::sync_light_switch_daemon();
+                                            cx.notify();
+                                        },
+                                    )
+                                })),
+                        ),
+                )
+                .child(row_desc(
+                    "日出偏移",
+                    Some("相对当地日出时刻提前或延后切换浅色。"),
+                    step_slider("ls-sr-off", &OFF_STEPS, sr_off_idx, true, cx, |i, cx| {
+                        ls::set_sunrise_offset_min(-60 + (i as i32) * 15);
+                        tray::sync_light_switch_daemon();
+                        cx.notify();
+                    }),
+                ))
+                .child(row_desc(
+                    "日落偏移",
+                    Some("相对当地日落时刻提前或延后切换深色。"),
+                    step_slider("ls-ss-off", &OFF_STEPS, ss_off_idx, true, cx, |i, cx| {
+                        ls::set_sunset_offset_min(-60 + (i as i32) * 15);
+                        tray::sync_light_switch_daemon();
+                        cx.notify();
+                    }),
+                ));
+        }
+        ScheduleMode::NightLight => {
+            if !nl_avail {
+                body = body.child(
+                    div()
+                        .mx(px(space::LG))
+                        .my(px(space::SM))
+                        .px(px(space::MD))
+                        .py(px(space::SM))
+                        .rounded(px(radius::SM))
+                        .bg(tok::amber().alpha(0.10))
+                        .text_size(px(fs::META))
+                        .line_height(px(lh::META))
+                        .text_color(tok::amber())
+                        .child("未在当前用户注册表中读到 Windows 夜间模式状态，建议改用「固定时间」或「日出日落」。"),
+                );
+            }
+        }
+    }
+
+    body = body.child(row_desc(
+        "全局切换热键",
+        Some("任意界面手动切换系统浅/深色；冲突时将直接提示占用情况。"),
+        seg(
+            "ls-hk-seg",
+            &["关闭", "Alt+Shift+D", "Ctrl+Alt+Shift+D", "Win+Ctrl+Shift+D"],
+            hk.idx(),
+            cx,
+            |i, cx| {
+                let p = HotkeyPreset::from_idx(i);
+                ls::set_hotkey_preset(p);
+                events::log(Level::Info, "ui", format!("light_switch: hotkey = {}", p.as_str()));
+                tray::sync_light_switch_daemon();
+                cx.notify();
+            },
+        ),
+    ));
+
+    if let Some(err) = hk_err {
+        body = body.child(
+            div()
+                .mx(px(space::LG))
+                .my(px(space::SM))
+                .px(px(space::MD))
+                .py(px(space::SM))
+                .rounded(px(radius::SM))
+                .bg(tok::red().alpha(0.12))
+                .text_size(px(fs::META))
+                .line_height(px(lh::META))
+                .text_color(tok::red())
+                .child(format!("热键冲突：{err}")),
+        );
+    }
+
+    body
 }

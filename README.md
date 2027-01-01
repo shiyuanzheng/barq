@@ -1,21 +1,43 @@
 # Barq
 
-Barq 是面向 **ThinkBook 14+（ThinkBook 14 G4+ IAP / 21CX）** 的轻量级 Windows 系统工具箱，基于 Rust 与 GPUI Kit 构建，采用 daemon / UI 分进程架构：后台 daemon 常驻采样与控制，关闭主窗口仅退出 UI 进程；原生 Win32 托盘飞出不拉起主窗口，隐藏态低内存驻留。
+**Barq** 取自阿拉伯语 **برق**，意为「闪电」；logo 以羽毛与闪电为形，取轻与快之意。
 
-目标是替代联想电脑管家 / Lenovo Vantage 的常用硬件控制功能，不做体检评分、一键加速、商城与悬浮球。
+Barq 是为 **ThinkBook 14+** 打造的轻量级 Windows 系统工具：一个常驻后台的小程序，把实时遥测、性能与电源、设备控制、音视频、网络诊断收进一个干净利落的界面，替代联想电脑管家 / Lenovo Vantage 的常用硬件功能——没有体检评分、一键加速、商城和悬浮球。
 
-## 主要特性
+![概览](docs/screenshots/overview.png)
 
-- **实时遥测与设备详情**：CPU、内存、多物理磁盘（含 NVMe/ATA 温度与 SMART 健康度）、多网卡（WLAN / Tailscale / FlClash 分列）、GPU 与电池实时曲线；1 秒硬件采样与连续曲线渲染分离，采样不阻塞 UI。
-- **性能与电源**：性能模式（节能 / 均衡 / 野兽，Fn+Q 同步）、CPU 实时功耗与温度分色、电池养护充电（75–80%）、临时充满一次、USB 常供电、拔电自动切节能。
-- **设备控制**：开盖开机、FnLock、键盘背光（关/低/高）、智能续航、显示刷新率切换与轮换、护眼色温、CapsLock/NumLock OSD。
-- **音视频**：Dolby 六种模式（动态/游戏/电影/音乐/语音/定制）真实读切换、扬声器降噪、麦克风静音状态、超级分辨率状态。
-- **网络**：链路拓扑与断网恢复、国内节点测速（下载/上传/延迟）、网络诊断。
-- **硬件信息**：实时遥测详情、本机配置、Lenovo 公共目录驱动更新检查。
-- **清理**：系统清理 / 开发缓存 / 大文件，删除进回收站，危险项默认不勾。
-- **OSD 与传感器**：模式切换 OSD、传感器实时 OSD 条（指标可选）、传感器 CSV 记录、阈值告警。
-- **浅深色切换**：按计划自动切换系统浅色/深色模式，托盘与命令面板一键切换。
-- **命令面板**：Ctrl+K 搜索命令与开关。
+## 为什么做 Barq
+
+官方工具越来越臃肿，真正每天要用的就那么几件事：看一眼温度功耗、切个性能模式、调个充电上限、换个刷新率。Barq 只做这些事，并把它们做到快：
+
+- **轻**：后台 daemon 隐藏态低内存驻留，关闭主窗口只退出界面；托盘飞出是原生小窗，不拉起主程序。
+- **真**：所有读数来自真实硬件采样，读不到就显示 `—`，不编造、不做假按钮；所有硬件写入回读验证，失败自动回滚。
+- **顺**：1 秒采样与连续曲线渲染分离，曲线平滑滚动不跳帧；开关乐观更新，状态不闪烁、不抖动。
+- **独立**：直连固件与系统接口，不依赖、不跳转联想电脑管家。
+
+## 功能
+
+- **实时遥测**：CPU、内存、磁盘、网络、GPU、电池六卡实时曲线，点击进入详情；多物理磁盘温度与健康度、多网卡分列（WLAN / 虚拟网卡各自统计）。
+- **性能与电源**：节能 / 均衡 / 野兽三档与 Fn+Q 同步，CPU 实时功耗与温度分色告警；电池养护充电（75–80%）、临时充满一次、USB 常供电、拔电自动切节能。
+- **设备控制**：键盘背光、FnLock、开盖开机、智能续航；显示刷新率切换与 Fn+R 轮换、护眼色温滑杆；系统浅色/深色按计划自动切换。
+- **音视频**：杜比六种模式真实切换（动态/游戏/电影/音乐/语音/定制），扬声器降噪，麦克风静音指示。
+- **网络**：链路拓扑与断网自动恢复，国内节点测速（下载/上传/延迟），一键网络诊断。
+- **硬件信息**：实时详情、本机配置、官方驱动目录更新检查。
+- **清理**：系统清理 / 开发缓存 / 大文件扫描，删除进回收站，危险项默认不勾。
+- **OSD 与记录**：模式切换与传感器实时 OSD（指标可选、位置/时长/透明度可调），传感器 CSV 记录，阈值告警。
+- **命令面板**：Ctrl+K 搜索全部命令与开关，一步直达。
+
+| 性能 | 网络 |
+| --- | --- |
+| ![性能](docs/screenshots/performance.png) | ![网络](docs/screenshots/network.png) |
+| 设备控制 | |
+| ![设备控制](docs/screenshots/devices.png) | |
+
+## 使用
+
+从 [Releases](https://github.com/shiyuanzheng/barq/releases) 下载 `barq.exe` 直接运行，无需安装。首次运行会常驻托盘，左键打开飞出面板，右键菜单打开主窗口。
+
+部分硬件读数（CPU 温度/功耗等）需要系统装有 PawnIO 驱动；未装或未授权时对应读数显示 `—`，其余功能不受影响。
 
 ## 构建
 
@@ -26,23 +48,19 @@ cargo test
 cargo build --release
 ```
 
-产物为 `target/release/barq.exe`。部分硬件读数（CPU 温度/功耗等）依赖 [PawnIO](https://pawnio.eu/) 驱动，未安装或未授权时对应读数显示 `—`，不影响其他功能。
+产物为 `target/release/barq.exe`。架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 兼容性
 
-主要在 ThinkBook 14 G4+ IAP（21CX，i5-12500H）上开发与实机验证。其他 Lenovo 机型的固件接口（EnergyDrv / ACPI VPC2004）可能不同，未验证机型请谨慎使用硬件写入功能；所有写入均回读验证，失败回滚。
-
-## 开源许可与致谢
-
-本项目整体采用 **GNU Affero General Public License v3.0 or later（AGPL-3.0-or-later）**，完整文本见 [LICENSE](LICENSE)。
-
-- 遥测数据层与图表渲染核心部分改编自 [Argus](https://github.com/Ray-lea/Argus)（AGPL-3.0-or-later）。
-- 显示/驱动目录/传感器记录等功能参考 [ThinkBook Toolkit](https://github.com/lhzlhz419/ThinkBookToolkit)（MPL-2.0）的公开协议与工作流，clean-room Rust 实现，未复制 C# 源码。
-- 逐文件来源与改动记录见 [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES)。
+Barq 在作者的 ThinkBook 14 G4+ IAP（21CX，i5-12500H）上开发与实机验证。其他机型的固件接口可能不同，未验证机型请谨慎使用硬件写入功能。
 
 ## 参与
 
-见 [CONTRIBUTING.md](CONTRIBUTING.md)。安全问题见 [SECURITY.md](SECURITY.md)。
+欢迎 Issue 与 PR，见 [CONTRIBUTING.md](CONTRIBUTING.md)；安全问题见 [SECURITY.md](SECURITY.md)。
+
+## 许可
+
+本项目采用 **GNU Affero General Public License v3.0 or later（AGPL-3.0-or-later）**，全文见 [LICENSE](LICENSE)，第三方声明见 [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES)。
 
 ## 免责声明
 

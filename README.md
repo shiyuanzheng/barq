@@ -4,6 +4,8 @@
 [![Release](https://img.shields.io/github/v/release/shiyuanzheng/barq)](https://github.com/shiyuanzheng/barq/releases)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 
+中文 | [English](README.en.md)
+
 **Barq** 取自阿拉伯语 **برق**，意为「闪电」；logo 以羽毛与闪电为形，取轻与快之意。
 
 Barq 是为 **ThinkBook 14+** 打造的轻量级 Windows 系统工具：一个常驻后台的小程序，把实时遥测、性能与电源、设备控制、音视频、网络诊断收进一个干净利落的界面，替代联想电脑管家 / Lenovo Vantage 的常用硬件功能——没有体检评分、一键加速、商城和悬浮球。

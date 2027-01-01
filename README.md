@@ -4,6 +4,16 @@ Barq 是面向 **ThinkBook 14+（ThinkBook 14 G4+ IAP / 21CX）** 的轻量级 W
 
 目标是替代联想电脑管家 / Lenovo Vantage 的常用硬件控制功能，不做体检评分、一键加速、商城与悬浮球。
 
+## 界面
+
+| 概览 | 性能 |
+| --- | --- |
+| ![概览](docs/screenshots/overview.png) | ![性能](docs/screenshots/performance.png) |
+| 网络 | 设备控制 |
+| ![网络](docs/screenshots/network.png) | ![设备控制](docs/screenshots/devices.png) |
+
+架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
 ## 主要特性
 
 - **实时遥测与设备详情**：CPU、内存、多物理磁盘（含 NVMe/ATA 温度与 SMART 健康度）、多网卡（WLAN / Tailscale / FlClash 分列）、GPU 与电池实时曲线；1 秒硬件采样与连续曲线渲染分离，采样不阻塞 UI。

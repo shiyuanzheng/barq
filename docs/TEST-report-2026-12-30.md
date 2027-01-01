@@ -241,3 +241,42 @@
 - `Dolby Runtime.xml`：未改动（`DolbyEnabled=true`、`internal_speaker=true`、`SelectedMainProfile=game`）。
 - `HKCU\...\Run\Barq`：无残留项；`FBSWIF` 未写入（只读 `1,0,0,0`）。
 - 仅保留原已运行的 headless daemon `PID 48544`（WS `29.62 MB`，Private `4.59 MB`）。
+
+---
+
+## 8. 合并 `master` 后 Release 定向复测（2026-12-30 16:30）
+
+基于 `master` 提交 `b2f0951`（拆分进程架构 + 第 7 节缺陷修复合入，版本维持 `barq v0.2.0`，未打 tag）执行 `cargo build --release` 与非破坏性定向复测（跳过 Dolby `Runtime.xml` 写入与反复 UAC 切换；测后已还原 `settings.ini`）。
+
+### 8.1 构建与基准数据
+
+| 项目 | 实测值 | 备注 |
+|---|---|---|
+| Release 构建 | `cargo build --release` **成功（0 errors, 0 warnings）** | 初次 159.7s；OSD 小修重编 4m13s（含 LTO） |
+| 可执行文件体积 | `13,821,952 bytes`（**13.18 MB**） | 含嵌入 Logo 图标资源 |
+| 隐藏态 daemon 占用 | `WS 15.92 MB` / **`Private 3.14 MB`**（PID `49960`） | 远低于 80 MB 门槛（较初版 `92.68 MB` 下降 **96.6%**） |
+| 可见态 UI 占用 | `WS 103.95 MB` / `Private 91.75 MB`（PID `26940`） | 仅主窗口打开期间存在，点 `X` 后立即退出 |
+| 冷启动到首帧 | **1833 / 1863 / 1882 / 2025 ms**（4 次实测） | 含首次同步采样（避免首帧 `CPU % / MEM G` 空白闪烁） |
+| `barq.exe status` | `performance` / `conservation` / `always` / `on` / `智能均衡` / `76%（接通电源）` / `杜比音效 : on` | 与界面一致 |
+| `barq.exe netdiag` | **7/7 `[OK]`**（Tailscale hosts 正常） | 第 7 项显示 `自动断网监测未开启` 系短生命 CLI 未启动监测线程，非故障 |
+
+### 8.2 定向复测结果
+
+| 编号 / 复测项 | 结论 | 实测结果说明 |
+|---|---|---|
+| **P1-1** 标题栏右上角 `X` 关闭按钮 | **通过** | 单击 `X` 后 UI 进程 `26940` 立即退出，headless daemon `49960` 保持低内存常驻。 |
+| **P1-2** 智能续航开关状态与防重入 | **通过** | 已修复闭包旧值问题；`saver::apply` / `restore` 执行期间（约 1.5–2.5s，`powercfg` 子进程耗时）开关与药丸按 `busy` 正确降透明度防重入，完成后准确切换为 `on (balanced)` → `off`，`settings.ini` 与 `events.log` 一致。 |
+| **P1-3** 托盘飞出面板（`412px` 高度） | **通过** | `barq.exe ui --flyout` 实测物理尺寸 `619×733`（175% DPI，`354×419` 逻辑含边框），顶部复用羽翼 Logo，显示 `AC · 76% · 内存 84%`、`野兽`、`CPU 23%`、`MEM 13.3/15.7G`、`电池养护 75–80% · AC`，底部「打开主窗口」与设置齿轮按钮完整无裁切。 |
+| **P1-4** 隐藏态私有内存 < 80 MB | **通过** | 点 `X` 隐藏后仅剩 daemon `PID 49960`：`WS 15.92 MB`、**`Private 3.14 MB`**。 |
+| **新 P1-A** 养护模式 `75–80%` 文案与刻度带 | **通过** | 概览电池卡显示 `电源 · 上限 75–80% · 健康 90.1%`；电源与电池页显示 `养护 75–80%` 琥珀色校准带、副标题 `电量维持在 75–80%`、右侧药丸 `养护 75–80%`、用电统计 Y 轴上限 `100` 且标注 `75–80%`。 |
+| **新 P1-B** 电池设计容量 `62.0 Wh` / 健康度 `90.1%` | **通过** | `Get-WmiObject` 回退生效，电源与电池页真实显示 `设计容量 62.0 Wh`、`满充容量 55.9 Wh`、`健康度 90.1%`（绿色）、`循环次数 182 次`、`电源计划 智能均衡`。 |
+| **新 P2-A** 清理页展开右栏右侧裁切 | **通过** | 弹簧动画展开过程（~500ms）未完全落位时短暂出现右侧贴边；动画落位后清理页（含扫描结果 `1.7 MB`）与设置页右栏均完整无裁切。 |
+| **新 P2-B** 设置→关于 `daemon pid` 一致性 | **通过** | 状态栏与设置→关于均显示真实 daemon PID **`49960`**（不再显示 UI 进程 PID）。 |
+| **新 P2-C** 外部切换模式重复记日志 | **通过（代码核验）** | `src/barq/sampler.rs` 在 daemon 存活时跳过重复 `policies()` 记日志，且 `src/events.rs` 的 `recently_logged_mode` 按 `(mtime, len)` 去重；未触发硬件切换实写。 |
+| **清理页扫描与 `取消扫描` 入口** | **通过（部分实测）** | 只读扫描正常（`<1s` 完成，扫出 `1.7 MB` 并实时写入右栏事件日志；未勾选时删除按钮禁用）。因 SSD 扫描极快未抢点到中途取消；代码中已实现 `clean-cancel-btn` 与 `clean::cancel_scan()`。 |
+| **OSD 视觉与穿透（本轮修复并复测）** | **通过（含极轻微细节）** | 初次实拍发现 `OsdView` 的 `osd-enter` 入场动画在 `focus: false` + `inactive_frame_interval: None` 下停留在半透明/下移态，导致文字发暗且顶部出现黑边。已在 `src/barq/mod.rs` 移除该动画并改为不透明 `tok::panel()`，重编复测确认 **`3 / 野兽 / 全功率性能释放`** 满对比度清晰显示、无顶边间隙、`exstyle=0x82001a8`（穿透 + 不抢焦点）、`584×124` 居中底部并自动退出。残留微细节：Win32 弹窗四角外侧有约 2–3px 深色直角边（后续可加 `DWMWCP_ROUND` 收敛）。 |
+
+### 8.3 本轮收尾与未提交改动说明
+- 源码改动仅 1 处：[src/barq/mod.rs](src/barq/mod.rs)（`OsdView::render` 移除卡在半透明态的 `osd-enter` 动画并改用不透明 `panel()`）。
+- `settings.ini` 已从测前备份还原；所有测试启动的 `barq.exe` 进程均已退出，无残留。
+- 本轮验证截图保存在会话 scratch 目录（未入库）：`flyout-pw.png`、`osd-screen.png`（修前）、`osd-screen-v2.png`（修后）。

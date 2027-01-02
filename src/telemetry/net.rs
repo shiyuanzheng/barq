@@ -376,35 +376,6 @@ fn utf16z(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
 }
 
-/// Return the alias of the first Up physical adapter via `GetIfTable2`.
-pub fn first_up_physical_adapter() -> Option<String> {
-    let mut table: *mut MibIfTable2 = std::ptr::null_mut();
-    if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
-        return None;
-    }
-    let count = unsafe { (*table).num_entries as usize };
-    let rows = unsafe { std::slice::from_raw_parts((*table).table.as_ptr(), count) };
-    let mut best: Option<String> = None;
-    for row in rows {
-        if !wanted(row) {
-            continue;
-        }
-        let alias = utf16z(&row.alias);
-        let desc = utf16z(&row.description);
-        let kind = classify_kind(row, &alias, &desc);
-        if kind == "wifi" || kind == "ethernet" {
-            let name = if alias.is_empty() { desc } else { alias };
-            if !name.is_empty() {
-                best = Some(name);
-                if kind == "wifi" {
-                    break;
-                }
-            }
-        }
-    }
-    unsafe { FreeMibTable(table as *mut c_void) };
-    best
-}
 
 /// Return active (Up) TUN / proxy / VPN virtual adapter names (e.g. FlClash, Clash, Wintun, Tailscale).
 pub fn active_tun_adapters() -> Vec<String> {

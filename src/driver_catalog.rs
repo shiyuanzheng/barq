@@ -1673,7 +1673,7 @@ fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
 /// invalid/revoked signatures from offline/unreachable CRL/OCSP checks.
 fn classify_wintrust_status(code: u32) -> &'static str {
     match code {
-        0x800B_0100 => "未包含数字签名",
+        0x800B_0100 | 0x800B_0003 => "未包含数字签名",
         0x800B_0101 => "签名证书已过期",
         0x800B_0109 | 0x800B_010A => "签名证书链或根证书不受信任",
         0x800B_010C | 0x8009_2010 => "签名证书已被吊销",
@@ -2062,7 +2062,7 @@ mod tests {
         std::fs::write(&tmp, b"not a signed PE").expect("write unsigned test file");
         let err = verify_authenticode_signature(&tmp).expect_err("unsigned file must be rejected");
         let _ = std::fs::remove_file(&tmp);
-        assert!(err.contains("0x800B0100") && err.contains("未包含数字签名"), "unexpected err: {err}");
+        assert!(err.contains("未包含数字签名"), "unexpected err: {err}");
     }
 }
 

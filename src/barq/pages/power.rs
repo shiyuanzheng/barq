@@ -46,6 +46,9 @@ pub fn page(
     let limit_lbl = charge_limit_label(&eff_charge);
     let sub_txt = match (snap.on_battery, limit_lbl) {
         (true, _) => "电池供电中".to_string(),
+        (false, Some(_)) if conservation && pct_val > 80 => {
+            "电源供电 · 当前高于养护上限，将自然回落至 80% 以下".to_string()
+        }
         (false, Some(l)) if conservation => format!("电源供电 · 电量维持在 {l}"),
         (false, _) => "电源供电中".to_string(),
     };
@@ -90,7 +93,15 @@ pub fn page(
     };
     let live_w = mb
         .watts()
-        .map(|w| format!("{w:+.1} W"))
+        .map(|w| {
+            if w > 0.05 {
+                format!("充电 +{w:.1} W")
+            } else if w < -0.05 {
+                format!("放电 −{:.1} W", w.abs())
+            } else {
+                "待机 0.0 W".to_string()
+            }
+        })
         .unwrap_or_else(|| "—".into());
     let minmax_w = match (snap.mon.batt_min_w, snap.mon.batt_max_w) {
         (Some(lo), Some(hi)) => format!("{lo:+.1} / {hi:+.1} W"),
@@ -154,20 +165,42 @@ pub fn page(
                 .child(page_title("电源与电池", ""))
                 .child(div().flex_1())
                 .child({
+                    let batt_id_hidden = slow.lock().unwrap_or_else(|e| e.into_inner()).batt_id_hidden;
+                    let slow_bid = slow.clone();
                     let mut parts = vec![model.clone()];
                     if !batt.manufacturer.is_empty() {
                         parts.push(batt.manufacturer.clone());
                     }
                     if !batt.hardware_id.is_empty() {
-                        parts.push(format!("ID {}", batt.hardware_id));
+                        let id_disp = if batt_id_hidden { "***" } else { batt.hardware_id.as_str() };
+                        parts.push(format!("ID {id_disp}"));
                     }
                     div()
-                        .font(mono_font())
-                        .text_size(px(fs::META))
-                        .line_height(px(lh::META))
-                        .text_color(tok::faint())
-                        .truncate()
-                        .child(parts.join(" · "))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font(mono_font())
+                                .text_size(px(fs::META))
+                                .line_height(px(lh::META))
+                                .text_color(tok::faint())
+                                .truncate()
+                                .child(parts.join(" · ")),
+                        )
+                        .when(!batt.hardware_id.is_empty(), |d| {
+                            d.child(ghost_icon_btn(
+                                "power-batt-id-toggle",
+                                if batt_id_hidden { IconName::Eye } else { IconName::EyeOff },
+                                if batt_id_hidden { "显示电池 ID" } else { "隐藏" },
+                                cx.listener(move |_, _, _, cx| {
+                                    let mut g = slow_bid.lock().unwrap_or_else(|e| e.into_inner());
+                                    g.batt_id_hidden = !batt_id_hidden;
+                                    cx.notify();
+                                }),
+                            ))
+                        })
                 })
                 .child(
                     div()

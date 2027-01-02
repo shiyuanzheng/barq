@@ -254,7 +254,7 @@ pub fn start_scan(slow: &Arc<Mutex<Slow>>) {
 }
 
 pub(super) fn start_recycle(slow: &Arc<Mutex<Slow>>) {
-    let (tab, paths, n_label, bytes) = {
+    let (tab, paths, n_label, _bytes) = {
         let g = slow.lock().unwrap_or_else(|e| e.into_inner());
         let tab = g.clean.tab;
         match tab {
@@ -331,7 +331,7 @@ pub(super) fn start_recycle(slow: &Arc<Mutex<Slow>>) {
     }
     let s2 = slow.clone();
     std::thread::spawn(move || {
-        let (ok, fail) = clean::recycle(&paths);
+        let rep = clean::recycle_detailed(&paths);
         let fresh_disks = clean::disks();
         let mut g = s2.lock().unwrap_or_else(|e| e.into_inner());
         g.busy = None;
@@ -340,27 +340,24 @@ pub(super) fn start_recycle(slow: &Arc<Mutex<Slow>>) {
         g.clean.disks = fresh_disks;
         match tab {
             CleanTab::Regular => {
-                if let Some(cats) = g.clean.regular_scan.as_mut() {
+                let clean = &mut g.clean;
+                if let Some(cats) = clean.regular_scan.as_mut() {
                     for c in cats.iter_mut() {
-                        let prev_len = c.paths.len();
+                        if !clean.regular_selected.contains(c.id) {
+                            continue;
+                        }
                         c.paths.retain(|p| p.exists());
-                        let removed_bytes: u64 = c
-                            .preview
-                            .iter()
-                            .filter(|e| !e.path.exists())
-                            .map(|e| e.bytes)
-                            .sum();
                         c.preview.retain(|e| e.path.exists());
                         if c.paths.is_empty() {
                             c.bytes = 0;
                             c.count = 0;
-                        } else if c.paths.len() < prev_len {
-                            c.bytes = c.bytes.saturating_sub(removed_bytes);
+                        } else {
+                            c.bytes = c.paths.iter().map(|p| clean::path_size(p)).sum();
                             c.count = c.paths.len() as u64;
                         }
                     }
                 }
-                g.clean.regular_selected.clear();
+                clean.regular_selected.clear();
             }
             CleanTab::Social => {
                 if let Some(items) = g.clean.social_scan.as_mut() {
@@ -375,24 +372,64 @@ pub(super) fn start_recycle(slow: &Arc<Mutex<Slow>>) {
                 g.clean.large_selected.clear();
             }
         }
+        let hard_fail = rep.failed_access + rep.failed_other;
+        let sample_note = if rep.failed_samples.is_empty() {
+            String::new()
+        } else {
+            format!(" · 示例: {}", rep.failed_samples.join(", "))
+        };
         events::log(
-            if fail == 0 { Level::Ok } else { Level::Warn },
+            if hard_fail == 0 { Level::Ok } else { Level::Warn },
             "ui",
             format!(
-                "cleanup: {n_label}, {ok} ok / {fail} fail → recycle bin ({})",
-                clean::fmt_size(bytes)
+                "cleanup: {n_label}, {} ok ({}) / {} in_use / {} access / {} other → recycle bin{sample_note}",
+                rep.ok_count,
+                clean::fmt_size(rep.ok_bytes),
+                rep.skipped_in_use,
+                rep.failed_access,
+                rep.failed_other,
             ),
         );
-        let msg = if fail == 0 {
+        let msg = if rep.total_failed() == 0 {
             format!(
-                "已移至回收站 {ok} 项（约 {}），可从回收站恢复",
-                clean::fmt_size(bytes)
+                "已移至回收站 {} 项（释放 {}），可从回收站恢复",
+                rep.ok_count,
+                clean::fmt_size(rep.ok_bytes)
             )
+        } else if hard_fail == 0 {
+            if rep.ok_count > 0 {
+                format!(
+                    "已移至回收站 {} 项（释放 {}），另有 {} 项正被程序占用已跳过",
+                    rep.ok_count,
+                    clean::fmt_size(rep.ok_bytes),
+                    rep.skipped_in_use
+                )
+            } else {
+                format!(
+                    "所选 {} 项均正被程序占用已跳过（关闭对应程序后可清理）",
+                    rep.skipped_in_use
+                )
+            }
         } else {
-            format!("已移至回收站 {ok} 项，{fail} 项失败（占用中、权限不足或超过回收站上限）")
+            let mut parts = Vec::new();
+            if rep.skipped_in_use > 0 {
+                parts.push(format!("{} 项占用跳过", rep.skipped_in_use));
+            }
+            if rep.failed_access > 0 {
+                parts.push(format!("{} 项权限不足", rep.failed_access));
+            }
+            if rep.failed_other > 0 {
+                parts.push(format!("{} 项移入失败", rep.failed_other));
+            }
+            format!(
+                "已移至回收站 {} 项（释放 {}），{}",
+                rep.ok_count,
+                clean::fmt_size(rep.ok_bytes),
+                parts.join("，")
+            )
         };
         g.clean_last_result = Some(msg.clone());
-        toast(&mut g, msg, fail > 0);
+        toast(&mut g, msg, hard_fail > 0 || rep.ok_count == 0);
         drop(g);
         tray::wake_ui();
     });

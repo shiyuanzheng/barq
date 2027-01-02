@@ -48,8 +48,52 @@ fn main() {
     let rc_file = out_dir.join("barq.rc");
     let res_file = out_dir.join("barq.res");
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
-    let rc_content = format!("1 ICON \"{ico_escaped}\"\n");
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let ver_parts: Vec<u16> = pkg_ver
+        .split('.')
+        .take(3)
+        .map(|s| s.split('-').next().unwrap_or("0").parse::<u16>().unwrap_or(0))
+        .collect();
+    let (v_maj, v_min, v_pat) = (
+        ver_parts.first().copied().unwrap_or(0),
+        ver_parts.get(1).copied().unwrap_or(0),
+        ver_parts.get(2).copied().unwrap_or(0),
+    );
+    let rc_content = format!(
+        r#"1 ICON "{ico_escaped}"
+
+1 VERSIONINFO
+FILEVERSION {v_maj},{v_min},{v_pat},0
+PRODUCTVERSION {v_maj},{v_min},{v_pat},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Barq Contributors\0"
+            VALUE "FileDescription", "Barq - ThinkBook System Control & Telemetry\0"
+            VALUE "FileVersion", "{pkg_ver}\0"
+            VALUE "InternalName", "barq\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026-2027 Barq Contributors (AGPL-3.0-or-later)\0"
+            VALUE "OriginalFilename", "barq.exe\0"
+            VALUE "ProductName", "Barq\0"
+            VALUE "ProductVersion", "{pkg_ver}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"#
+    );
     fs::write(&rc_file, rc_content).expect("failed to write barq.rc");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     let status = Command::new(&rc_exe)
         .args(["/nologo", "/fo"])

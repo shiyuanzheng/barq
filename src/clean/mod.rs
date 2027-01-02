@@ -206,36 +206,233 @@ const FOF_NOCONFIRMATION: u16 = 0x10;
 const FOF_NOERRORUI: u16 = 0x400;
 const FOF_SILENT: u16 = 0x4;
 
-/// Send paths to the Recycle Bin in chunks (double-NUL multi-string has a
-/// practical length limit). Deduplicates parent/child overlaps first.
-/// Returns `(recycled_count, failed_count)` verified by re-checking existence.
-pub fn recycle(paths: &[PathBuf]) -> (u64, u64) {
-    let deduped = dedupe_parent_child(paths);
-    let mut ok = 0u64;
-    let mut fail = 0u64;
-    for chunk in deduped.chunks(128) {
-        let mut buf: Vec<u16> = Vec::new();
-        for p in chunk {
-            let s = p.to_string_lossy();
-            let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-            buf.extend(s.encode_utf16());
-            buf.push(0);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteProbe {
+    Deletable,
+    InUse,
+    AccessDenied,
+    Other,
+}
+
+/// Fast Win32 probe checking whether a file/dir can be opened with DELETE
+/// access right now without modifying it. Filters out active locks (Explorer
+/// thumbcache, running browser cache DBs, open logs) before scan/recycle.
+pub(crate) fn probe_deletable(path: &Path) -> DeleteProbe {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+    }
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    let w = crate::ffi::wide(&path.to_string_lossy());
+    unsafe {
+        let h = crate::ffi::CreateFileW(
+            w.as_ptr(),
+            DELETE_ACCESS,
+            SHARE_ALL,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        );
+        if h != crate::ffi::INVALID_HANDLE_VALUE && !h.is_null() {
+            crate::ffi::CloseHandle(h);
+            return DeleteProbe::Deletable;
         }
+        match GetLastError() {
+            2 | 3 => DeleteProbe::Deletable,
+            32 | 33 => DeleteProbe::InUse,
+            5 => DeleteProbe::AccessDenied,
+            _ => DeleteProbe::Other,
+        }
+    }
+}
+
+/// Compute total byte size of a file or directory (skipping reparse points).
+pub fn path_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if is_reparse(&meta) {
+        return 0;
+    }
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    for e in entries.flatten() {
+        total = total.saturating_add(path_size(&e.path()));
+    }
+    total
+}
+
+/// Detailed outcome of a Recycle Bin operation, separating active file locks
+/// from real permission/system failures and tracking exact freed bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecycleReport {
+    pub ok_count: u64,
+    pub ok_bytes: u64,
+    pub skipped_in_use: u64,
+    pub failed_access: u64,
+    pub failed_other: u64,
+    pub failed_samples: Vec<String>,
+}
+
+impl RecycleReport {
+    pub fn total_failed(&self) -> u64 {
+        self.skipped_in_use + self.failed_access + self.failed_other
+    }
+
+    fn record_failure(&mut self, path: &Path, probe: DeleteProbe) {
+        let reason = match probe {
+            DeleteProbe::InUse => {
+                self.skipped_in_use += 1;
+                "占用中"
+            }
+            DeleteProbe::AccessDenied => {
+                self.failed_access += 1;
+                "权限不足"
+            }
+            DeleteProbe::Deletable | DeleteProbe::Other => {
+                self.failed_other += 1;
+                "移入失败"
+            }
+        };
+        if self.failed_samples.len() < 5 {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            self.failed_samples.push(format!("{name} ({reason})"));
+        }
+    }
+}
+
+fn sh_recycle_batch(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut buf: Vec<u16> = Vec::new();
+    for p in paths {
+        let s = p.to_string_lossy();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        buf.extend(s.encode_utf16());
         buf.push(0);
-        let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
-        op.wFunc = FO_DELETE;
-        op.pFrom = buf.as_ptr();
-        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-        let _ = unsafe { SHFileOperationW(&mut op) };
-        for p in chunk {
+    }
+    buf.push(0);
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = buf.as_ptr();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    let _ = unsafe { SHFileOperationW(&mut op) };
+}
+
+fn collect_leaf_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>, subdirs: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_reparse(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_leaf_files(&p, out, subdirs);
+            subdirs.push(p);
+        } else {
+            out.push((p, meta.len()));
+        }
+    }
+}
+
+/// When recycling an entire directory fails (e.g. a few locked files inside a
+/// browser cache folder), recycle every unlocked leaf file inside it and prune
+/// empty subdirectories so 95%+ of the cache is still cleanly recovered.
+fn recycle_dir_children_best_effort(dir: &Path, report: &mut RecycleReport) {
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    collect_leaf_files(dir, &mut files, &mut subdirs);
+    if files.is_empty() {
+        if fs::remove_dir(dir).is_ok() {
+            report.ok_count += 1;
+        } else {
+            report.record_failure(dir, probe_deletable(dir));
+        }
+        return;
+    }
+    for chunk in files.chunks(64) {
+        let batch_paths: Vec<PathBuf> = chunk.iter().map(|(p, _)| p.clone()).collect();
+        sh_recycle_batch(&batch_paths);
+        for (p, sz) in chunk {
             if !p.exists() {
-                ok += 1;
+                report.ok_count += 1;
+                report.ok_bytes = report.ok_bytes.saturating_add(*sz);
             } else {
-                fail += 1;
+                // SHFileOperationW aborts the rest of a batch upon hitting a locked item;
+                // retry individually so unlocked siblings are still recycled.
+                sh_recycle_batch(std::slice::from_ref(p));
+                if !p.exists() {
+                    report.ok_count += 1;
+                    report.ok_bytes = report.ok_bytes.saturating_add(*sz);
+                } else {
+                    report.record_failure(p, probe_deletable(p));
+                }
             }
         }
     }
-    (ok, fail)
+    for sd in subdirs {
+        let _ = fs::remove_dir(&sd);
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+/// Send paths to the Recycle Bin with automatic single-item fallback (avoiding
+/// `SHFileOperationW`'s batch-abort on the first locked file) and best-effort
+/// leaf-file fallback for partially locked directories.
+pub fn recycle_detailed(paths: &[PathBuf]) -> RecycleReport {
+    let deduped = dedupe_parent_child(paths);
+    let sized: Vec<(PathBuf, u64)> = deduped.into_iter().map(|p| { let sz = path_size(&p); (p, sz) }).collect();
+    let mut report = RecycleReport::default();
+    for chunk in sized.chunks(64) {
+        let batch_paths: Vec<PathBuf> = chunk.iter().map(|(p, _)| p.clone()).collect();
+        sh_recycle_batch(&batch_paths);
+        let mut remaining: Vec<&(PathBuf, u64)> = Vec::new();
+        for item in chunk {
+            if !item.0.exists() {
+                report.ok_count += 1;
+                report.ok_bytes = report.ok_bytes.saturating_add(item.1);
+            } else {
+                remaining.push(item);
+            }
+        }
+        for (p, sz) in remaining {
+            sh_recycle_batch(std::slice::from_ref(p));
+            if !p.exists() {
+                report.ok_count += 1;
+                report.ok_bytes = report.ok_bytes.saturating_add(*sz);
+            } else if p.is_dir() {
+                recycle_dir_children_best_effort(p, &mut report);
+            } else {
+                report.record_failure(p, probe_deletable(p));
+            }
+        }
+    }
+    report
+}
+
+/// Send paths to the Recycle Bin in chunks. Returns `(recycled_count, failed_count)`.
+pub fn recycle(paths: &[PathBuf]) -> (u64, u64) {
+    let rep = recycle_detailed(paths);
+    (rep.ok_count, rep.total_failed())
 }
 
 pub fn fmt_size(bytes: u64) -> String {
@@ -416,6 +613,42 @@ mod tests {
         assert_eq!(fmt_size(1024), "1 KB");
         assert_eq!(fmt_size(1_048_576), "1.0 MB");
         assert_eq!(fmt_size(1_073_741_824), "1.00 GB");
+    }
+
+    #[test]
+    fn probe_deletable_detects_in_use_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = std::env::temp_dir().join(format!("barq_probe_lock_{}.tmp", std::process::id()));
+        fs::write(&p, b"hello").unwrap();
+        assert_eq!(probe_deletable(&p), DeleteProbe::Deletable);
+        let locked = fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert_eq!(probe_deletable(&p), DeleteProbe::InUse);
+        drop(locked);
+        assert_eq!(probe_deletable(&p), DeleteProbe::Deletable);
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn recycle_detailed_does_not_abort_siblings_on_locked_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("barq_recycle_batch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("01_locked.tmp");
+        let f2 = dir.join("02_free.tmp");
+        let f3 = dir.join("03_free.tmp");
+        fs::write(&f1, vec![1u8; 64]).unwrap();
+        fs::write(&f2, vec![2u8; 128]).unwrap();
+        fs::write(&f3, vec![3u8; 256]).unwrap();
+        let guard = fs::OpenOptions::new().read(true).share_mode(0).open(&f1).unwrap();
+        let rep = recycle_detailed(&[f1.clone(), f2.clone(), f3.clone()]);
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(rep.ok_count, 2);
+        assert_eq!(rep.ok_bytes, 128 + 256);
+        assert_eq!(rep.skipped_in_use, 1);
+        assert_eq!(rep.failed_access, 0);
+        assert_eq!(rep.failed_other, 0);
     }
 
     #[test]

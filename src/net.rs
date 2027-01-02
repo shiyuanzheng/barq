@@ -299,27 +299,37 @@ pub fn diag_step(step: usize) -> (&'static str, String, bool) {
                 suspicious == 0,
             )
         }
-        // 4. proxy
+        // 4. proxy & active TUN adapters
         4 => {
             let proxy = proxy_enabled();
-            (
-                "网络代理",
-                if proxy {
-                    "已配置系统代理（如非本人设置请检查）".into()
-                } else {
-                    "未启用系统代理".into()
-                },
-                !proxy,
-            )
+            let tuns = crate::telemetry::net::active_tun_adapters();
+            let tun_list = tuns.join("、");
+            match (proxy, tuns.is_empty()) {
+                (true, false) => (
+                    "网络代理",
+                    format!("已启用系统代理，且检测到 TUN 代理/VPN 网卡（{tun_list}）"),
+                    false,
+                ),
+                (true, true) => (
+                    "网络代理",
+                    "已配置系统代理（如非本人设置请检查）".into(),
+                    false,
+                ),
+                (false, false) => (
+                    "网络代理",
+                    format!("未启用系统代理，但检测到 TUN 代理/VPN 网卡（{tun_list}）运行中"),
+                    false,
+                ),
+                (false, true) => ("网络代理", "未启用系统代理或 TUN 代理网卡".into(), true),
+            }
         }
-        // 5. internet reachability
+        // 5. internet reachability with real RTT
         5 => {
-            let net_ok = PUBLIC_PROBES.iter().any(|ip| ping(ip));
-            (
-                "上网流畅度",
-                if net_ok { "外网连通正常".into() } else { "无法访问外网".into() },
-                net_ok,
-            )
+            let rtt = PUBLIC_PROBES.iter().find_map(|ip| ping_rtt(ip));
+            match rtt {
+                Some(ms) => ("上网流畅度", format!("外网连通正常（延迟 {ms} ms）"), true),
+                None => ("上网流畅度", "无法访问外网（公共节点无响应）".into(), false),
+            }
         }
         // 6. auto-repair status: existing UI channel for the manual-intervention
         //    hint when auto repair gave up (#9-3c)
@@ -349,10 +359,15 @@ fn proxy_enabled() -> bool {
 }
 
 /// Lightweight repair (safe anytime, used by auto monitor).
+/// Targets the active physical adapter when known so disconnected/virtual NICs
+/// don't cause spurious non-zero exit codes from `ipconfig /renew`.
 pub fn light_repair() -> bool {
     let a = cmd_ok("ipconfig", &["/flushdns"]);
-    let b = cmd_ok("ipconfig", &["/renew"]);
-    a && b
+    let b = match crate::telemetry::net::first_up_physical_adapter() {
+        Some(alias) if !alias.is_empty() => cmd_ok("ipconfig", &["/renew", &alias]),
+        _ => cmd_ok("ipconfig", &["/renew"]),
+    };
+    a || b
 }
 
 /// Full repair incl. winsock/ip reset (manual button; needs reboot afterwards).
@@ -365,14 +380,16 @@ pub fn repair() -> Vec<(&'static str, bool)> {
     ]
 }
 
-pub fn repair_count() -> u64 { REPAIR_COUNT.load(Ordering::Relaxed) }
 pub fn set_repair_count(n: u64) { REPAIR_COUNT.store(n, Ordering::Relaxed); }
-pub fn monitor_on() -> bool { MONITOR_ON.load(Ordering::Relaxed) }
+pub fn monitor_on() -> bool { crate::settings::get_bool("net_monitor", true) }
 
 /// Manual-intervention hint when auto repair gave up after repeated failures
-/// (#9-3c), rendered as the 7th diag() row.
+/// (#9-3c), rendered as the 7th diag() row. Checks both in-process atomic and
+/// persisted settings flag so the UI process sees daemon-side stalls.
 fn monitor_notice() -> &'static str {
-    if REPAIR_STALLED.load(Ordering::Relaxed) {
+    if REPAIR_STALLED.load(Ordering::Relaxed)
+        || crate::settings::get_bool("net_repair_stalled", false)
+    {
         "自动断网修复连续失败，请手动执行「网络修复」（非管理员可能被拒绝）"
     } else {
         ""
@@ -397,10 +414,22 @@ fn boot_age_secs() -> u64 { unsafe { GetTickCount64() / 1000 } }
 ///   manual hint instead of spinning forever (e.g. non-admin /renew denial).
 pub fn start_monitor(enabled: bool) {
     MONITOR_ON.store(enabled, Ordering::Relaxed);
-    if !enabled { REPAIR_STALLED.store(false, Ordering::Relaxed); }
+    if !enabled {
+        REPAIR_STALLED.store(false, Ordering::Relaxed);
+        if crate::settings::get_bool("net_repair_stalled", false) {
+            crate::settings::set_bool("net_repair_stalled", false);
+        }
+    }
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| { std::thread::spawn(monitor_loop); });
+}
+
+fn set_repair_stalled(stalled: bool) {
+    let prev = REPAIR_STALLED.swap(stalled, Ordering::Relaxed);
+    if prev != stalled || crate::settings::get_bool("net_repair_stalled", false) != stalled {
+        crate::settings::set_bool("net_repair_stalled", stalled);
+    }
 }
 
 fn monitor_loop() {
@@ -410,7 +439,16 @@ fn monitor_loop() {
     let mut repair_fails: u32 = 0;
     loop {
         std::thread::sleep(Duration::from_secs(30));
-        if !MONITOR_ON.load(Ordering::Relaxed) { fail_streak = 0; continue; }
+        // Sync from settings.ini so toggles made in the UI process take effect
+        // in the headless daemon without spawning a competing monitor thread.
+        let enabled = crate::settings::get_bool("net_monitor", true);
+        MONITOR_ON.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            fail_streak = 0;
+            repair_fails = 0;
+            set_repair_stalled(false);
+            continue;
+        }
         // monotonic gap detection (#31-N3): GetTickCount64 keeps counting
         // across suspend and ignores NTP clock steps; a gap far beyond the
         // 30s cadence = we were asleep — warm up instead of racing the reconnect
@@ -426,7 +464,7 @@ fn monitor_loop() {
         if !public_down {
             fail_streak = 0;
             repair_fails = 0;
-            REPAIR_STALLED.store(false, Ordering::Relaxed);
+            set_repair_stalled(false);
             continue;
         }
         // fixable only when the gateway still answers; otherwise it is a local
@@ -441,16 +479,40 @@ fn monitor_loop() {
         LAST_REPAIR.store(now, Ordering::Relaxed);
         // stop the spin after repeated failed repairs (non-admin /renew etc.)
         if repair_fails >= 3 { continue; }
-        let ran = light_repair();
-        if ran { std::thread::sleep(Duration::from_secs(8)); }
+        crate::events::log(
+            crate::events::Level::Warn,
+            "net",
+            format!("公网连续 3 次不可达（网关 {gw} 可达），触发自动恢复"),
+        );
+        let _ = light_repair();
+        std::thread::sleep(Duration::from_secs(8));
         if PUBLIC_PROBES.iter().any(|ip| ping(ip)) {
             repair_fails = 0;
-            REPAIR_STALLED.store(false, Ordering::Relaxed);
-            REPAIR_COUNT.fetch_add(1, Ordering::Relaxed);
-            crate::settings::set_u64("net_repair_count", REPAIR_COUNT.load(Ordering::Relaxed));
+            fail_streak = 0;
+            set_repair_stalled(false);
+            let count = REPAIR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::settings::set_u64("net_repair_count", count);
+            crate::events::log(
+                crate::events::Level::Ok,
+                "net",
+                format!("断网自动恢复成功（累计第 {count} 次）"),
+            );
         } else {
             repair_fails += 1;
-            if repair_fails >= 3 { REPAIR_STALLED.store(true, Ordering::Relaxed); }
+            if repair_fails >= 3 {
+                set_repair_stalled(true);
+                crate::events::log(
+                    crate::events::Level::Err,
+                    "net",
+                    "断网自动恢复连续失败 3 次，已暂停重试，请手动执行「网络修复」",
+                );
+            } else {
+                crate::events::log(
+                    crate::events::Level::Warn,
+                    "net",
+                    format!("断网自动恢复未生效（第 {repair_fails}/3 次尝试）"),
+                );
+            }
         }
     }
 }
@@ -479,7 +541,7 @@ pub const SPEED_NODES: [SpeedNode; 6] = [
         probe_path: "",
         down_path: "",
         up_path: None,
-        down_conns: 4,
+        down_conns: 6,
         up_conns: 2,
     },
     SpeedNode {
@@ -490,7 +552,7 @@ pub const SPEED_NODES: [SpeedNode; 6] = [
         probe_path: "/debian/ls-lR.gz",
         down_path: "/debian/ls-lR.gz",
         up_path: None,
-        down_conns: 4,
+        down_conns: 6,
         up_conns: 0,
     },
     SpeedNode {
@@ -501,7 +563,7 @@ pub const SPEED_NODES: [SpeedNode; 6] = [
         probe_path: "/debian/ls-lR.gz",
         down_path: "/debian/ls-lR.gz",
         up_path: None,
-        down_conns: 4,
+        down_conns: 6,
         up_conns: 0,
     },
     SpeedNode {
@@ -512,7 +574,7 @@ pub const SPEED_NODES: [SpeedNode; 6] = [
         probe_path: "/debian/ls-lR.gz",
         down_path: "/debian/ls-lR.gz",
         up_path: None,
-        down_conns: 4,
+        down_conns: 6,
         up_conns: 0,
     },
     SpeedNode {
@@ -523,7 +585,7 @@ pub const SPEED_NODES: [SpeedNode; 6] = [
         probe_path: "/debian/ls-lR.gz",
         down_path: "/debian/ls-lR.gz",
         up_path: None,
-        down_conns: 4,
+        down_conns: 6,
         up_conns: 0,
     },
     SpeedNode {
@@ -534,7 +596,7 @@ pub const SPEED_NODES: [SpeedNode; 6] = [
         probe_path: "/__down?bytes=0",
         down_path: "/__down?bytes=50000000",
         up_path: Some("/__up"),
-        down_conns: 4,
+        down_conns: 6,
         up_conns: 2,
     },
 ];
@@ -838,8 +900,8 @@ fn measure_download_stage(
     }
 
     let start = std::time::Instant::now();
-    let warmup = Duration::from_millis(1500);
-    let max_dur = Duration::from_secs(8);
+    let warmup = Duration::from_millis(2000);
+    let max_dur = Duration::from_secs(10);
     let mut warmup_bytes: Option<(std::time::Instant, u64)> = None;
     let mut prev_t = start;
     let mut prev_b = 0u64;

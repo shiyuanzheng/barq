@@ -95,6 +95,7 @@ pub fn page(
         .flex()
         .flex_col()
         .gap(px(space::SM))
+        .pb(px(space::XXL))
         .when(show_alert, |d| d.child(mem_alert_banner(mem_pct, slow, cx)))
         .child(overview_band(snap, &eff_perf, perf_pending, snap_arc, slow, cx))
         .when(snap.perf == "unknown", |d| {
@@ -274,15 +275,15 @@ fn telemetry_grid(
         .unwrap_or_else(|| "—".to_string());
     let batt = snap.battery.map(|p| p.to_string()).unwrap_or_else(|| "—".into());
     let limit_lbl = charge_limit_label(&snap.charge);
-    let batt_rate_txt = m
-        .batt
-        .watts()
-        .filter(|w| w.abs() >= 0.05)
-        .map(|w| format!(" · {:.1} W", w.abs()))
-        .unwrap_or_default();
+    let batt_rate_txt = match m.batt.watts() {
+        Some(w) if w >= 0.05 => format!(" · 充电 +{:.1} W", w),
+        Some(w) if w <= -0.05 => format!(" · 放电 −{:.1} W", w.abs()),
+        Some(_) => " · 待机 0.0 W".to_string(),
+        None => String::new(),
+    };
     let batt_ctx = format!(
         "{}{} · 上限 {} · 健康 {}",
-        if snap.on_battery { "电池" } else { "电源" },
+        if snap.on_battery { "电池" } else { "交流电" },
         batt_rate_txt,
         limit_lbl.unwrap_or("—"),
         health_txt,
@@ -299,11 +300,16 @@ fn telemetry_grid(
     } else {
         c.gpu_sub.as_str()
     };
-    let gpu_ctx = if m.gpu_ded_mb.is_finite() && m.gpu_ded_mb > 0.0 {
-        format!("{gpu_sub_clean} · 显存 {:.0} MB", m.gpu_ded_mb)
-    } else {
-        gpu_sub_clean.to_string()
-    };
+    let mut gpu_parts: Vec<String> = vec![gpu_sub_clean.to_string()];
+    if let Some((ref proc_name, proc_pct)) = m.gpu_top_proc {
+        if proc_pct >= 1.0 {
+            gpu_parts.push(format!("{proc_name} {proc_pct:.0}%"));
+        }
+    }
+    if m.gpu_ded_mb.is_finite() && m.gpu_ded_mb > 0.0 {
+        gpu_parts.push(format!("显存 {:.0} MB", m.gpu_ded_mb));
+    }
+    let gpu_ctx = gpu_parts.join(" · ");
 
     let disk_badge: Option<(&'static str, Hsla)> = if !m.disk_act.is_finite() {
         None
@@ -418,7 +424,7 @@ fn telemetry_grid(
             ctx: c.disk_sub.clone(),
             ctx_color: None,
             note: "",
-            scale: crate::telemetry::scale::fmt_rate_ceiling(c.disk_ymax),
+            scale: format!("量程 {}", crate::telemetry::scale::fmt_rate_ceiling(c.disk_ymax)),
             badge: disk_badge,
             color: tok::metric_disk(),
             series: &m.rw,
@@ -444,7 +450,7 @@ fn telemetry_grid(
             },
             ctx_color: None,
             note: "",
-            scale: crate::telemetry::scale::fmt_rate_ceiling(c.net_ymax),
+            scale: format!("量程 {}", crate::telemetry::scale::fmt_rate_ceiling(c.net_ymax)),
             badge: None,
             color: tok::metric_net(),
             series: &m.net_rx,
@@ -481,7 +487,7 @@ fn telemetry_grid(
             unit: if snap.battery.is_some() { "%".into() } else { "".into() },
             ctx: batt_ctx,
             ctx_color: None,
-            note: if snap.on_battery { "" } else { "交流" },
+            note: "",
             scale: "100%".into(),
             badge: if snap.on_battery { Some(("电池", tok::amber())) } else { None },
             color: if snap.on_battery { tok::amber() } else { tok::metric_batt() },
@@ -987,7 +993,7 @@ fn quick_toggles(
                     false,
                     tok::accent_fill(),
                     cx.listener(move |_, _, _, cx| {
-                        let cur = crate::net::monitor_on();
+                        let cur = crate::settings::get_bool("net_monitor", true);
                         actions::toggle_net_monitor(!cur, &snap_net);
                         cx.notify();
                     }),
@@ -1098,24 +1104,46 @@ fn quick_toggles(
                     .id("quick-diag")
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .h(px(54.))
+                    .gap(px(space::MD))
+                    .h(px(56.))
                     .px(px(space::LG))
+                    .bg(tok::inset().alpha(0.45))
                     .cursor_pointer()
                     .hover(|s| s.bg(tok::wash_hover()))
                     .active(|s| s.bg(tok::wash_pressed()))
                     .focus_visible(|s| s.border_1().border_color(tok::focus_ring()))
                     .child(
                         div()
+                            .size(px(30.))
+                            .rounded(px(radius::SM))
+                            .bg(tok::accent_dim())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(Icon::new(IconName::Activity).size(px(15.)).text_color(tok::accent())),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
                             .min_w_0()
-                            .child(div().text_size(px(fs::BODY)).line_height(px(lh::BODY)).text_color(tok::text()).child("网络诊断"))
-                            .child(div().text_size(px(fs::META)).line_height(px(lh::META)).text_color(tok::faint()).truncate().child("六项检测 · 发现问题并修复")),
+                            .child(div().text_size(px(fs::BODY)).line_height(px(lh::BODY)).text_color(tok::accent()).font_weight(FontWeight::MEDIUM).child("网络诊断"))
+                            .child(div().text_size(px(fs::META)).line_height(px(lh::META)).text_color(tok::faint()).truncate().child("前往网络页 · 六步检测")),
                     )
                     .child(div().flex_1())
-                    .child(Icon::new(IconName::ChevronRight).size(px(16.)).text_color(tok::faint()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .text_size(px(fs::META))
+                            .line_height(px(lh::META))
+                            .text_color(tok::accent())
+                            .child("进入")
+                            .child(Icon::new(IconName::ChevronRight).size(px(14.)).text_color(tok::accent())),
+                    )
                     .on_click(cx.listener(move |_, _, _, cx| {
                         actions::start_diag(&slow3);
                         tray::PAGE.store(tray::pages::NETWORK, Ordering::Relaxed);

@@ -42,10 +42,37 @@ extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
     fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
     fn K32GetProcessMemoryInfo(h: *mut std::ffi::c_void, pmc: *mut PROCESS_MEMORY_COUNTERS, cb: u32) -> i32;
+    fn QueryFullProcessImageNameW(h: *mut std::ffi::c_void, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
 }
 
 const TH32CS_SNAPPROCESS: u32 = 2;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+/// Resolve a Windows PID to its executable basename (e.g. `dwm.exe`) with minimal overhead.
+pub fn process_name_for_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return Some("System Idle".into());
+    }
+    if pid == 4 {
+        return Some("System".into());
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+        let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        (!base.is_empty()).then(|| base.to_string())
+    }
+}
 
 #[derive(Clone)]
 pub struct ProcRow {

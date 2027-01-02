@@ -163,8 +163,15 @@ pub fn set_saver(on: bool, mode: Option<&'static str>, snap: &Arc<Mutex<Snapshot
 }
 
 pub fn toggle_net_monitor(on: bool, snap: &Arc<Mutex<Snapshot>>) {
-    net::start_monitor(on);
     settings::set_bool("net_monitor", on);
+    if !on {
+        settings::set_bool("net_repair_stalled", false);
+    }
+    // Only manage an in-process monitor when running standalone without the
+    // headless daemon; otherwise the daemon's monitor_loop picks up settings.ini.
+    if !tray::has_live_daemon() {
+        net::start_monitor(on);
+    }
     let mut sn = snap.lock().unwrap_or_else(|e| e.into_inner());
     sn.net_monitor = on;
     save_cached_snapshot(&sn);

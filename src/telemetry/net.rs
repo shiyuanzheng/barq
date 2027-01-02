@@ -376,6 +376,49 @@ fn utf16z(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
 }
 
+
+/// Return active (Up) TUN / proxy / VPN virtual adapter names (e.g. FlClash, Clash, Wintun, Tailscale).
+pub fn active_tun_adapters() -> Vec<String> {
+    let mut table: *mut MibIfTable2 = std::ptr::null_mut();
+    if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
+        return Vec::new();
+    }
+    let count = unsafe { (*table).num_entries as usize };
+    let rows = unsafe { std::slice::from_raw_parts((*table).table.as_ptr(), count) };
+    let mut out = Vec::new();
+    for row in rows {
+        let filter = (row.flags & 0x02) != 0;
+        if filter || row.if_type == IF_TYPE_LOOPBACK || row.oper_status != IF_OPER_STATUS_UP {
+            continue;
+        }
+        let alias = utf16z(&row.alias);
+        let desc = utf16z(&row.description);
+        let la = alias.to_ascii_lowercase();
+        let ld = desc.to_ascii_lowercase();
+        let is_tun = la.contains("flclash")
+            || la.contains("clash")
+            || la.contains("mihomo")
+            || la.contains("meta")
+            || la.contains("sing-box")
+            || la.contains("wintun")
+            || la.contains("tailscale")
+            || la.contains("wireguard")
+            || la.contains("utun")
+            || ld.contains("wintun")
+            || ld.contains("wireguard")
+            || ld.contains("sing-box")
+            || ld.contains("clash");
+        if is_tun {
+            let label = if !alias.is_empty() { alias } else { desc };
+            if !label.is_empty() && !out.contains(&label) {
+                out.push(label);
+            }
+        }
+    }
+    unsafe { FreeMibTable(table as *mut c_void) };
+    out
+}
+
 fn fmt_mac(bytes: &[u8], len: usize) -> String {
     let n = len.min(bytes.len()).min(8);
     if n == 0 {

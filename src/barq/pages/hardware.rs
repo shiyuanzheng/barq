@@ -78,7 +78,13 @@ fn items(mask_serial: bool) -> Vec<Item> {
     v.push(Item {
         cat: "主板",
         model: if hw.board.is_empty() { dash() } else { hw.board.clone() },
-        spec: if hw.board_spec.is_empty() { dash() } else { hw.board_spec.clone() },
+        spec: if hw.board_spec.is_empty() {
+            dash()
+        } else if mask_serial {
+            "***".into()
+        } else {
+            hw.board_spec.clone()
+        },
         icon: IconName::Cpu,
         is_machine: false,
     });
@@ -208,6 +214,7 @@ fn inventory_view(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> impl In
         .flex()
         .flex_col()
         .gap(px(space::SM))
+        .pb(px(space::XXL))
         .child(
             div()
                 .flex()
@@ -217,7 +224,7 @@ fn inventory_view(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> impl In
                         .text_size(px(fs::SUB))
                         .line_height(px(lh::SUB))
                         .text_color(tok::muted())
-                        .child("只读真实硬件信息（整机序列号可单独隐藏，复制内容同步遵循当前隐藏状态）"),
+                        .child("只读真实硬件信息（整机序列号与主板编号默认隐藏，复制内容同步遵循当前隐藏状态）"),
                 )
                 .child(div().flex_1())
                 .child(ghost_icon_btn(
@@ -354,7 +361,7 @@ fn driver_updates_view(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> im
     let sl_bios_cancel = slow.clone();
     let sl_bios_go = slow.clone();
 
-    let mut root = div().flex().flex_col().gap(px(space::MD));
+    let mut root = div().flex().flex_col().gap(px(space::MD)).pb(px(space::XXL));
 
     // Header toolbar
     root = root.child(
@@ -402,7 +409,13 @@ fn driver_updates_view(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> im
                     ))
                     .child(btn(
                         "drv-scan-btn",
-                        if scanning { "扫描中…" } else { "检查驱动更新" },
+                        if scanning {
+                            "扫描中…"
+                        } else if scan_opt.is_some() {
+                            "重新检查"
+                        } else {
+                            "检查驱动更新"
+                        },
                         true,
                         !scanning,
                         cx.listener(move |_, _, _, cx| {

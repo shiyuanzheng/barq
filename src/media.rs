@@ -1365,6 +1365,56 @@ pub fn denoise_set(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Read-only SCM check: returns true if `ElevocService` or `ElevocControlService` is currently running.
+pub fn elevoc_service_running() -> bool {
+    use crate::ffi::{HANDLE, wide};
+
+    #[repr(C)]
+    struct ServiceStatus {
+        service_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        check_point: u32,
+        wait_hint: u32,
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenSCManagerW(machine: *const u16, db: *const u16, access: u32) -> HANDLE;
+        fn OpenServiceW(scm: HANDLE, name: *const u16, access: u32) -> HANDLE;
+        fn QueryServiceStatus(svc: HANDLE, status: *mut ServiceStatus) -> i32;
+        fn CloseServiceHandle(h: HANDLE) -> i32;
+    }
+
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_RUNNING: u32 = 4;
+
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return false;
+        }
+        let mut running = false;
+        for name in ["ElevocService", "ElevocControlService"] {
+            let svc = OpenServiceW(scm, wide(name).as_ptr(), SERVICE_QUERY_STATUS);
+            if !svc.is_null() {
+                let mut st: ServiceStatus = std::mem::zeroed();
+                if QueryServiceStatus(svc, &mut st) != 0 && st.current_state == SERVICE_RUNNING {
+                    running = true;
+                }
+                CloseServiceHandle(svc);
+                if running {
+                    break;
+                }
+            }
+        }
+        CloseServiceHandle(scm);
+        running
+    }
+}
+
 // ---- Core Audio default microphone mute state (standard Windows MMDevice API) ----
 mod mic_audio {
     use std::ffi::c_void;

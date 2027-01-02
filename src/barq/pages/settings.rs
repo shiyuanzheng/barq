@@ -33,6 +33,7 @@ pub fn page(
         .flex()
         .flex_col()
         .gap(px(space::MD))
+        .pb(px(space::XXL))
         .child(
             div()
                 .flex()
@@ -647,12 +648,6 @@ fn tray_group(cx: &mut Context<BarqApp>) -> impl IntoElement {
                             cx.notify();
                         }),
                     ),
-                ))
-                .child(setting_row(
-                    true,
-                    "托盘图标样式",
-                    Some("走势 / 占比 / 数字样式后续版本提供；当前为静态图标。"),
-                    row_val("静态图标"),
                 )),
         )
 }
@@ -1049,8 +1044,8 @@ fn notify(cx: &mut Context<BarqApp>) -> impl IntoElement {
                 .child(setting_row(
                     true,
                     "内存阈值",
-                    None,
-                    step_slider("set-mem-th", &["85%", "90%", "92%", "95%"], mem_idx, true, cx, move |i, _| {
+                    Some(if alerts_on { "持续超过该占用率时提醒。" } else { "开启上方「阈值告警」后可调。" }),
+                    step_slider("set-mem-th", &["85%", "90%", "92%", "95%"], mem_idx, alerts_on, cx, move |i, _| {
                         let v = mem_opts[i];
                         settings::set_u64("mem_threshold", v);
                         log_setting("mem_threshold", &format!("{v}%"));
@@ -1059,8 +1054,8 @@ fn notify(cx: &mut Context<BarqApp>) -> impl IntoElement {
                 .child(setting_row(
                     true,
                     "温度阈值",
-                    Some("需启用传感器，支持 1°C 精确步进。"),
-                    range_slider("set-temp-th", 80, 100, 1, temp_cur, "°C", true, cx, move |v, _| {
+                    Some(if alerts_on { "需启用传感器，支持 1°C 精确步进。" } else { "开启上方「阈值告警」后可调。" }),
+                    range_slider("set-temp-th", 80, 100, 1, temp_cur, "°C", alerts_on, cx, move |v, _| {
                         settings::set_u64("temp_threshold", v);
                         log_setting("temp_threshold", &format!("{v}°C"));
                     }),
@@ -1068,8 +1063,8 @@ fn notify(cx: &mut Context<BarqApp>) -> impl IntoElement {
                 .child(setting_row(
                     true,
                     "电量阈值",
-                    Some("使用电池且低于阈值时提醒一次。"),
-                    step_slider("set-batt-th", &["10%", "15%", "20%", "30%"], batt_idx, true, cx, move |i, _| {
+                    Some(if alerts_on { "使用电池且低于阈值时提醒一次。" } else { "开启上方「阈值告警」后可调。" }),
+                    step_slider("set-batt-th", &["10%", "15%", "20%", "30%"], batt_idx, alerts_on, cx, move |i, _| {
                         let v = batt_opts[i];
                         settings::set_u64("batt_threshold", v);
                         log_setting("batt_threshold", &format!("{v}%"));
@@ -1136,25 +1131,18 @@ fn about(snap: &Snapshot) -> impl IntoElement {
                         .text_size(px(fs::SUB))
                         .line_height(px(lh::SUB))
                         .text_color(tok::faint())
-                        .child("开源协议：AGPL-3.0-or-later。遥测数据层与图表核心部分改编自 Argus（AGPL-3.0-or-later），完整对应源码随发布包同步提供，第三方许可详见 THIRD-PARTY-NOTICES。"),
+                        .child("开源协议：AGPL-3.0-or-later（部分遥测与图表核心改编自 Argus），完整对应源码与 THIRD-PARTY-NOTICES 随发布包提供。非联想官方软件，与 Lenovo 无关。"),
                 ),
         )
         .child(
             rows()
-                .child(setting_row(false, "版本", None, row_val(concat!("v", env!("CARGO_PKG_VERSION")))))
                 .child(setting_row(
-                    true,
+                    false,
                     "后台进程",
                     Some("daemon 与 UI 分进程运行；关闭主窗口仅退出 UI，daemon 保持低内存常驻。"),
                     row_val(&format!("运行中 · PID {}", tray::daemon_pid())),
                 ))
                 .child(setting_row(true, "传感器", None, row_val(sensor_state)))
-                .child(setting_row(
-                    true,
-                    "开源协议",
-                    Some("AGPL-3.0-or-later · 完整对应源码随发布包同步提供"),
-                    row_val("AGPL-3.0-or-later"),
-                ))
                 .child(setting_row(
                     true,
                     "配置文件",

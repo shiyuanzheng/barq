@@ -28,19 +28,19 @@ pub(crate) fn mode_meta(key: &str) -> ModeMeta {
             key: "saving",
             icon_kind: "leaf",
             title: "节能模式",
-            desc: "降低功耗与发热，续航优先",
+            desc: "下调 PL1/PL2 功耗上限与风扇策略，续航优先",
         },
         "performance" | "geek" => ModeMeta {
             key: "performance",
             icon_kind: "flame",
             title: "野兽模式",
-            desc: "释放峰值性能，风扇与温度升高",
+            desc: "拉高 PL1/PL2 功耗上限并放宽散热，释放峰值性能",
         },
         _ => ModeMeta {
             key: "intelligent",
             icon_kind: "ring",
             title: "均衡模式",
-            desc: "性能与静音的日常平衡",
+            desc: "动态调整功耗上限与散热曲线，平衡性能与静音",
         },
     }
 }
@@ -111,6 +111,31 @@ pub fn page(
     };
     let pl1 = crate::monitor::pl1_watts();
     let pl1_txt = format_pl1_watts(pl1);
+    let lim = &m.thermal_power.power_limits;
+    let pl2_txt = lim
+        .pl2_w
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| format!("{v:.0} W"))
+        .unwrap_or_else(|| "—".into());
+    let tau_txt = lim
+        .tau_s
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| format!("{v:.0}s"))
+        .unwrap_or_else(|| "—".into());
+    let lock_txt = if m.sensor_state != 1 {
+        "需开启传感器"
+    } else if lim.locked {
+        "已锁定（固件只读）"
+    } else {
+        "未锁定"
+    };
+    let throttle_txt = if m.sensor_state != 1 {
+        "需开启传感器".to_string()
+    } else if lim.throttle_reasons.is_empty() {
+        "未触发限频".to_string()
+    } else {
+        lim.throttle_reasons.join(" · ")
+    };
 
     let p_avg_e_avg = {
         let cores = &m.cores;
@@ -147,6 +172,7 @@ pub fn page(
         .flex()
         .flex_col()
         .gap(px(space::SM))
+        .pb(px(space::XXL))
         .child(
             div()
                 .flex()
@@ -179,7 +205,7 @@ pub fn page(
                                 p => p == meta.key,
                             };
                             let pl1_badge = if selected && pl1_txt != "—" {
-                                format!("实测 PL1 {pl1_txt}W")
+                                format!("实测 PL1 {pl1_txt} W")
                             } else if selected {
                                 "当前生效".into()
                             } else {
@@ -292,9 +318,35 @@ pub fn page(
                         .gap(px(space::SM))
                         .child(stat_cell("CPU 占用", &cpu_txt, "%", tok::text()))
                         .child(stat_cell("频率", &freq_txt, "", tok::text()))
-                        .child(stat_cell("实时功耗", &cpu_pwr_txt, "W", tok::text()))
+                        .child(stat_cell("实时功耗（含核显）", &cpu_pwr_txt, "W", tok::text()))
                         .child(stat_cell("温度", &temp_txt, "", temp_color))
-                        .child(stat_cell("功耗上限", &pl1_txt, "W", tok::muted())),
+                        .child(stat_cell("长时上限 PL1", &pl1_txt, "W", tok::muted())),
+                )
+                .child(
+                    div()
+                        .pt(px(space::SM))
+                        .border_t_1()
+                        .border_color(tok::border())
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(space::MD))
+                        .font(mono_font())
+                        .text_size(px(fs::META))
+                        .line_height(px(lh::META))
+                        .text_color(tok::muted())
+                        .child(format!("短时上限 PL2：{pl2_txt}"))
+                        .child(format!("时间窗：{tau_txt}"))
+                        .child(format!("MSR 锁：{lock_txt}"))
+                        .child(
+                            div()
+                                .text_color(if !lim.throttle_reasons.is_empty() {
+                                    tok::amber()
+                                } else {
+                                    tok::muted()
+                                })
+                                .child(format!("限频状态：{throttle_txt}")),
+                        ),
                 ),
         )
         .child(sect("CPU 占用", "近 60 秒 · 连续滚动", &p_avg_e_avg))

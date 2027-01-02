@@ -39,8 +39,9 @@ use tray::pages::*;
 icon_assets!(BarqIcons, [
     Zap, Wifi, Volume2, Trash, Monitor, Gauge, Activity, Fan, Thermometer,
     Laptop, Globe, Shield, HardDrive, Copy, Eye, EyeOff, Search,
-    ChevronLeft, ChevronRight, Minus, Square, X, Check, SlidersHorizontal,
-    Clapperboard, Music, Gamepad2, Mic, Moon
+    ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Minus, Square, X, Check,
+    SlidersHorizontal, Clapperboard, Music, Gamepad2, Mic, Moon,
+    LayoutDashboard, Cpu, Download, File
 ]);
 
 const BARQ_LOGO_PNG: &[u8] = include_bytes!("../../res/logo-centered-256.png");
@@ -1738,6 +1739,8 @@ mod av_icon_asset_tests {
             IconName::Search,
             IconName::ChevronLeft,
             IconName::ChevronRight,
+            IconName::ChevronUp,
+            IconName::ChevronDown,
             IconName::Minus,
             IconName::Square,
             IconName::X,
@@ -1752,6 +1755,10 @@ mod av_icon_asset_tests {
             IconName::BatteryCharging,
             IconName::Settings,
             IconName::ExternalLink,
+            IconName::LayoutDashboard,
+            IconName::Cpu,
+            IconName::Download,
+            IconName::File,
         ];
         for icon in icons {
             let ok = assets

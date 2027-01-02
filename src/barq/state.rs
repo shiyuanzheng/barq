@@ -2,7 +2,7 @@
 //! `Snapshot` = cheap hardware/driver state (1s cadence when visible).
 //! `Slow` = background job results, toasts, per-operation pending state machine,
 //! and UI-only transient state.
-use crate::{energy, flip, its, media, net, saver, settings};
+use crate::{energy, flip, its, media, saver, settings};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -251,8 +251,8 @@ pub fn collect(read_flip: bool, drv: &mut Option<energy::Energy>) -> Snapshot {
         saver_on: settings::get_bool("saver_on", false),
         saver_mode: settings::get("saver_mode").unwrap_or_else(|| "balanced".into()),
         plan: String::new(),
-        net_monitor: net::monitor_on(),
-        repair_count: net::repair_count(),
+        net_monitor: settings::get_bool("net_monitor", true),
+        repair_count: settings::get_u64("net_repair_count", 0),
         dolby_avail: dolby.avail,
         dolby_on: dolby.enabled,
         dolby_profile: dolby.profile,
@@ -424,6 +424,8 @@ pub struct Slow {
     pub settings_group: usize,
     pub mem_alert_dismissed_at: Option<Instant>,
     pub hw_hidden: bool,
+    pub batt_id_hidden: bool,
+    pub virtual_nics_expanded: bool,
     pub clean: CleanState,
     pub clean_confirm_delete: bool,
     pub clean_last_result: Option<String>,
@@ -586,6 +588,9 @@ impl Slow {
         }
         let speed_history = crate::net::load_speed_history();
         Self {
+            hw_hidden: true,
+            batt_id_hidden: true,
+            virtual_nics_expanded: false,
             right_rail_open: settings::get_bool("right_rail", false),
             nav_collapsed: settings::get_bool("nav_collapsed", false),
             speedtest: SpeedtestState {

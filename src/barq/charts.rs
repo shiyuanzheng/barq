@@ -146,6 +146,22 @@ pub fn clock_end() -> f64 {
     g.end(Instant::now())
 }
 
+fn clock_interval_ms() -> f64 {
+    let g = clock_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    g.interval
+}
+
+/// Maximum allowed gap between consecutive samples in one continuous run.
+/// Live charts split runs across background/sleep pauses so unsampled gaps never
+/// render as a flat horizontal bridge across the 60s window.
+fn live_gap_ms(use_live_clock: bool) -> Option<f64> {
+    if use_live_clock {
+        Some((clock_interval_ms() * 3.0).max(6_000.0))
+    } else {
+        None
+    }
+}
+
 // ---------------- Scale tiers (from Argus charts.rs) ----------------
 
 /// The least whole number at or above `x`, at least 1; above ten, the least multiple of ten.
@@ -284,7 +300,10 @@ impl Cubic {
 }
 
 /// Split a timestamped series into contiguous finite runs.
-fn finite_runs(points: &[(f64, Option<f64>)]) -> Vec<Vec<(f64, f64)>> {
+/// When `max_gap_ms` is `Some(gap)`, any timestamp jump `t - prev_t > gap`
+/// (e.g. window hidden to tray or system sleep) starts a new run so the gap
+/// stays honestly blank instead of being bridged by a flat interpolated line.
+fn finite_runs(points: &[(f64, Option<f64>)], max_gap_ms: Option<f64>) -> Vec<Vec<(f64, f64)>> {
     let mut runs = Vec::new();
     let mut current = Vec::new();
     for &(t, v) in points {
@@ -294,6 +313,11 @@ fn finite_runs(points: &[(f64, Option<f64>)]) -> Vec<Vec<(f64, f64)>> {
                 if let Some(&(prev_t, _)) = current.last() {
                     if t <= prev_t {
                         continue;
+                    }
+                    if let Some(gap) = max_gap_ms {
+                        if t - prev_t > gap {
+                            runs.push(std::mem::take(&mut current));
+                        }
                     }
                 }
                 current.push((t, val));
@@ -332,8 +356,11 @@ struct CachedGeometry {
 
 static GEOMETRY_CACHE: OnceLock<Mutex<HashMap<u64, Arc<CachedGeometry>>>> = OnceLock::new();
 
-fn cached_geometry(points: &[(f64, Option<f64>)]) -> Option<Arc<CachedGeometry>> {
-    let runs = finite_runs(points);
+fn cached_geometry(
+    points: &[(f64, Option<f64>)],
+    max_gap_ms: Option<f64>,
+) -> Option<Arc<CachedGeometry>> {
+    let runs = finite_runs(points, max_gap_ms);
     if runs.is_empty() {
         return None;
     }
@@ -614,7 +641,8 @@ pub fn argus_sparkline(
 ) -> impl IntoElement {
     let min_v = ymin.min(ymax - 1.0);
     let max_v = ymax.max(min_v + 1.0);
-    let geom = cached_geometry(&series);
+    let gap = live_gap_ms(use_live_clock);
+    let geom = cached_geometry(&series, gap);
     let last_ts = series.last().map(|&(t, _)| t).unwrap_or(0.0);
 
     div()
@@ -661,8 +689,9 @@ pub fn argus_dual_sparkline(
 ) -> impl IntoElement {
     let min_v = ymin.min(ymax - 1.0);
     let max_v = ymax.max(min_v + 1.0);
-    let primary_geom = cached_geometry(&primary);
-    let secondary_geom = cached_geometry(&secondary);
+    let gap = live_gap_ms(use_live_clock);
+    let primary_geom = cached_geometry(&primary, gap);
+    let secondary_geom = cached_geometry(&secondary, gap);
     let last_ts = primary
         .last()
         .map(|&(t, _)| t)
@@ -715,7 +744,7 @@ pub fn argus_mini_sparkline(
     use_live_clock: bool,
 ) -> impl IntoElement {
     let max_v = ymax.max(1.0);
-    let geom = cached_geometry(&series);
+    let geom = cached_geometry(&series, live_gap_ms(use_live_clock));
     let last_ts = series.last().map(|&(t, _)| t).unwrap_or(0.0);
 
     div()
@@ -770,10 +799,11 @@ pub fn argus_detail_chart(
 ) -> impl IntoElement {
     let min_v = ymin.min(ymax - 1.0);
     let max_v = ymax.max(min_v + 1.0);
-    let primary_geom = cached_geometry(&primary);
+    let gap = live_gap_ms(use_live_clock);
+    let primary_geom = cached_geometry(&primary, gap);
     let secondary_geom = secondary
         .as_ref()
-        .and_then(|(s, c)| cached_geometry(s).map(|g| (g, *c)));
+        .and_then(|(s, c)| cached_geometry(s, gap).map(|g| (g, *c)));
     let last_ts = primary.last().map(|&(t, _)| t).unwrap_or(0.0);
     let grid_col = tok::border();
 
@@ -926,9 +956,27 @@ mod tests {
     #[test]
     fn geometry_cache_hits_on_unchanged_series() {
         let s = vec![(1000.0, Some(10.0)), (2000.0, Some(30.0)), (3000.0, Some(20.0))];
-        let g1 = cached_geometry(&s).unwrap();
-        let g2 = cached_geometry(&s).unwrap();
+        let g1 = cached_geometry(&s, Some(6_000.0)).unwrap();
+        let g2 = cached_geometry(&s, Some(6_000.0)).unwrap();
         assert!(Arc::ptr_eq(&g1, &g2));
+    }
+
+    #[test]
+    fn finite_runs_splits_on_background_sampling_gap() {
+        let pts = vec![
+            (10_000.0, Some(15.0)),
+            (11_000.0, Some(20.0)),
+            (101_000.0, Some(22.0)),
+            (102_000.0, Some(45.0)),
+        ];
+        let split = finite_runs(&pts, Some(6_000.0));
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].len(), 2);
+        assert_eq!(split[1].len(), 2);
+
+        let unsplit = finite_runs(&pts, None);
+        assert_eq!(unsplit.len(), 1);
+        assert_eq!(unsplit[0].len(), 4);
     }
 
     #[test]

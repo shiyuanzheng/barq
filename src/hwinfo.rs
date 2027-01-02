@@ -128,6 +128,15 @@ fn parse(s: &str) -> HwInfo {
             _ => {}
         }
     }
+    let ms = crate::telemetry::memory::memory_spec();
+    if let Some(ref kind) = ms.kind {
+        if ms.installed_bytes > 0 {
+            let gb = (ms.installed_bytes as f64 / 1_073_741_824.0).round() as u64;
+            h.mem_model = format!("{gb} GB {kind}");
+        } else if h.mem_model.contains("DDR5") && !h.mem_model.contains("LPDDR5") {
+            h.mem_model = h.mem_model.replace("DDR5", kind);
+        }
+    }
     h.ready = true;
     h
 }

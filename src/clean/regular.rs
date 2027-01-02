@@ -1,8 +1,8 @@
 //! Regular system, browser, installer, and opt-in developer cache scanner.
 use super::{
     cutoff_time, file_ext, insert_top_preview, is_access_denied, is_reparse, modified_secs,
-    reset_scan_cancel, scan_cancelled, CleanCat, FileEntry, ProgressReporter, ScanProgress,
-    PREVIEW_LIMIT,
+    probe_deletable, reset_scan_cancel, scan_cancelled, CleanCat, DeleteProbe, FileEntry,
+    ProgressReporter, ScanProgress, PREVIEW_LIMIT,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,9 +71,17 @@ pub fn run_legacy_cli(days: u64) -> (u64, u64) {
     total
 }
 
-fn dir_size(dir: &Path, reporter: &mut ProgressReporter, preview: &mut Vec<FileEntry>) -> (u64, u64, bool) {
+/// Walk a subdirectory, pre-filtering files currently locked or access-denied
+/// so browser caches and active temp folders only advertise genuinely cleanable files.
+fn dir_size(
+    dir: &Path,
+    reporter: &mut ProgressReporter,
+    preview: &mut Vec<FileEntry>,
+    deletable_files: &mut Vec<PathBuf>,
+) -> (u64, u64, u64, bool) {
     let mut bytes = 0u64;
     let mut count = 0u64;
+    let mut skipped = 0u64;
     let mut denied = false;
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
@@ -81,28 +89,46 @@ fn dir_size(dir: &Path, reporter: &mut ProgressReporter, preview: &mut Vec<FileE
             if is_access_denied(&err) {
                 denied = true;
             }
-            return (0, 0, denied);
+            skipped += 1;
+            return (0, 0, skipped, denied);
         }
     };
     for e in entries.flatten() {
         if scan_cancelled() {
             break;
         }
-        let Ok(meta) = e.metadata() else { continue };
+        let Ok(meta) = e.metadata() else {
+            skipped += 1;
+            continue;
+        };
         if is_reparse(&meta) {
             continue;
         }
         let p = e.path();
         if meta.is_dir() {
-            let (b, c, d) = dir_size(&p, reporter, preview);
+            let (b, c, s, d) = dir_size(&p, reporter, preview, deletable_files);
             bytes += b;
             count += c;
+            skipped += s;
             denied |= d;
         } else {
+            match probe_deletable(&p) {
+                DeleteProbe::InUse => {
+                    skipped += 1;
+                    continue;
+                }
+                DeleteProbe::AccessDenied => {
+                    denied = true;
+                    skipped += 1;
+                    continue;
+                }
+                DeleteProbe::Deletable | DeleteProbe::Other => {}
+            }
             let len = meta.len();
             bytes += len;
             count += 1;
             reporter.tick(len, dir);
+            deletable_files.push(p.clone());
             insert_top_preview(
                 preview,
                 FileEntry {
@@ -116,7 +142,7 @@ fn dir_size(dir: &Path, reporter: &mut ProgressReporter, preview: &mut Vec<FileE
             );
         }
     }
-    (bytes, count, denied)
+    (bytes, count, skipped, denied)
 }
 
 pub(crate) fn scan_dir_entries(
@@ -162,9 +188,39 @@ pub(crate) fn scan_dir_entries(
                 continue;
             }
         }
-        let (b, c, denied) = if meta.is_dir() {
-            dir_size(&p, reporter, &mut cat.preview)
+        if meta.is_dir() {
+            let mut dir_files = Vec::new();
+            let (b, c, s, denied) = dir_size(&p, reporter, &mut cat.preview, &mut dir_files);
+            if denied {
+                cat.needs_admin = true;
+            }
+            cat.skipped += s;
+            if b == 0 && c == 0 {
+                continue;
+            }
+            cat.bytes += b;
+            cat.count += c;
+            // If any file inside the directory is locked/denied (common in running
+            // browser caches), queue only the unlocked leaf files instead of the
+            // parent folder so recycling succeeds cleanly.
+            if s > 0 {
+                cat.paths.extend(dir_files);
+            } else {
+                cat.paths.push(p);
+            }
         } else {
+            match probe_deletable(&p) {
+                DeleteProbe::InUse => {
+                    cat.skipped += 1;
+                    continue;
+                }
+                DeleteProbe::AccessDenied => {
+                    cat.needs_admin = true;
+                    cat.skipped += 1;
+                    continue;
+                }
+                DeleteProbe::Deletable | DeleteProbe::Other => {}
+            }
             let len = meta.len();
             reporter.tick(len, dir);
             insert_top_preview(
@@ -178,17 +234,10 @@ pub(crate) fn scan_dir_entries(
                 },
                 PREVIEW_LIMIT,
             );
-            (len, 1, false)
-        };
-        if denied {
-            cat.needs_admin = true;
+            cat.bytes += len;
+            cat.count += 1;
+            cat.paths.push(p);
         }
-        if b == 0 && c == 0 {
-            continue;
-        }
-        cat.bytes += b;
-        cat.count += c;
-        cat.paths.push(p);
     }
 }
 
@@ -262,6 +311,18 @@ pub(crate) fn scan_thumbcache_dir(
             continue;
         }
         let p = e.path();
+        match probe_deletable(&p) {
+            DeleteProbe::InUse => {
+                cat.skipped += 1;
+                continue;
+            }
+            DeleteProbe::AccessDenied => {
+                cat.needs_admin = true;
+                cat.skipped += 1;
+                continue;
+            }
+            DeleteProbe::Deletable | DeleteProbe::Other => {}
+        }
         let len = meta.len();
         reporter.tick(len, dir);
         cat.bytes += len;

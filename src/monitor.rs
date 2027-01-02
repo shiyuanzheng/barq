@@ -162,6 +162,8 @@ pub struct MonState {
     pub pawnio_status: crate::telemetry::sensors::PawnIoStatus,
     /// Optional GPU power/temperature from vendor API.
     pub gpu_extra: crate::telemetry::gpu::GpuExtra,
+    /// Top GPU-consuming process (name, utilization %) from PDH GPU Engine pid attribution.
+    pub gpu_top_proc: Option<(String, f32)>,
     /// Native Windows IOCTL battery telemetry.
     pub batt: crate::telemetry::battery::BatteryTelemetry,
     /// Self footprint: process CPU% (whole machine) and working set MB.
@@ -232,6 +234,7 @@ impl Default for MonState {
             thermal_power: crate::telemetry::sensors::ThermalPowerSummary::default(),
             pawnio_status: crate::telemetry::sensors::PawnIoStatus::NotInstalled,
             gpu_extra: crate::telemetry::gpu::GpuExtra::default(),
+            gpu_top_proc: None,
             batt: crate::telemetry::battery::BatteryTelemetry::default(),
             self_cpu: f32::NAN,
             self_mem_mb: f32::NAN,
@@ -284,7 +287,9 @@ struct Monitor {
     c_w: usize,
     c_idle: usize,
     gpu_query: usize,
-    gpu_counters: Vec<(usize, String)>,
+    gpu_counters: Vec<(usize, String, Option<u32>)>,
+    gpu_top_proc: Option<(String, f32)>,
+    pid_name_cache: std::collections::HashMap<u32, String>,
     gpu_expand_at: u32,
     gpu_ticks: u32,
     core_counters: Vec<usize>,
@@ -299,6 +304,7 @@ struct Monitor {
     core_freqs_mhz: Vec<f32>,
     core_vid_v: f32,
     tjmax_c: f32,
+    power_limits: crate::telemetry::sensors::PowerLimits,
     disk_tracker: crate::telemetry::disk::DiskTracker,
     net_tracker: crate::telemetry::net::NetTracker,
     sensor_hist: crate::telemetry::sensors::SensorHistory,
@@ -350,6 +356,8 @@ impl Monitor {
             c_idle: 0,
             gpu_query: 0,
             gpu_counters: Vec::new(),
+            gpu_top_proc: None,
+            pid_name_cache: std::collections::HashMap::new(),
             gpu_expand_at: 0,
             gpu_ticks: 0,
             core_counters: Vec::new(),
@@ -364,6 +372,7 @@ impl Monitor {
             core_freqs_mhz: Vec::new(),
             core_vid_v: f32::NAN,
             tjmax_c: f32::NAN,
+            power_limits: crate::telemetry::sensors::PowerLimits::default(),
             disk_tracker: crate::telemetry::disk::DiskTracker::new(),
             net_tracker: crate::telemetry::net::NetTracker::new(),
             sensor_hist: crate::telemetry::sensors::SensorHistory::new(),
@@ -592,8 +601,10 @@ impl Monitor {
             let mut g = SENSOR.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rt) = g.as_mut() {
                 self.tjmax_c = rt.tjmax as f32;
-                if self.pdh_ticks % 5 == 0 {
-                    PL1_W.store(rt.pl1_watts().unwrap_or(f32::NAN), Ordering::Relaxed);
+                if self.pdh_ticks % 5 == 0 || self.power_limits.pl1_w.is_none() {
+                    let lim = rt.power_limits();
+                    PL1_W.store(lim.pl1_w.unwrap_or(f32::NAN), Ordering::Relaxed);
+                    self.power_limits = lim;
                 }
                 match rt.sample() {
                     Ok((tc, pw, ef, vid)) => {
@@ -633,6 +644,7 @@ impl Monitor {
             self.eff_mhz = f32::NAN;
             self.core_vid_v = f32::NAN;
             self.tjmax_c = f32::NAN;
+            self.power_limits = crate::telemetry::sensors::PowerLimits::default();
             PL1_W.store(f32::NAN, Ordering::Relaxed);
             if self.pawnio_present.is_none() || self.tick_count % 30 == 0 {
                 self.pawnio_present = Some(crate::telemetry::sensors::probe_pawnio_driver_present());
@@ -711,7 +723,7 @@ impl Monitor {
             let paths = expand_wildcard("\\GPU Engine(*)\\Utilization Percentage");
             if !paths.is_empty() {
                 unsafe {
-                    for (h, _) in &self.gpu_counters {
+                    for (h, _, _) in &self.gpu_counters {
                         let rc = PdhRemoveCounter(*h);
                         if rc != 0 {
                             eprintln!("[monitor] PdhRemoveCounter failed: 0x{rc:08X}");
@@ -719,6 +731,7 @@ impl Monitor {
                     }
                 }
                 self.gpu_counters.clear();
+                self.pid_name_cache.clear();
                 self.gpu_ticks = 0;
                 for path in paths {
                     let Some((_, rest)) = path.rsplit_once("engtype_") else { continue };
@@ -727,12 +740,13 @@ impl Monitor {
                     if ty.is_empty() {
                         continue;
                     }
+                    let pid = extract_gpu_pid(&path);
                     let mut h = 0usize;
                     let rc = unsafe {
                         PdhAddEnglishCounterW(self.gpu_query, wide(&path).as_ptr(), 0, &mut h)
                     };
                     if rc == 0 {
-                        self.gpu_counters.push((h, ty.to_string()));
+                        self.gpu_counters.push((h, ty.to_string(), pid));
                     }
                 }
                 if !self.gpu_counters.is_empty() {
@@ -764,25 +778,50 @@ impl Monitor {
         if self.gpu_ticks < 2 {
             return (self.last_gpu, self.gpu_type.clone());
         }
-        // Group by engine type without per-tick String clones / HashMap:
-        // engine types are few, a linear scan over a small Vec is cheaper.
+        // Group by engine type and per-PID utilization for top-process attribution.
         let mut groups: Vec<(&str, f64)> = Vec::new();
-        for (h, ty) in &self.gpu_counters {
+        let mut by_pid_engine: Vec<(u32, &str, f64)> = Vec::new();
+        for (h, ty, pid_opt) in &self.gpu_counters {
             if let Some(v) = fmt_counter(*h) {
                 match groups.iter_mut().find(|(t, _)| *t == ty.as_str()) {
                     Some((_, sum)) => *sum += v,
                     None => groups.push((ty.as_str(), v)),
                 }
+                if v > 0.1 {
+                    if let Some(pid) = *pid_opt {
+                        match by_pid_engine.iter_mut().find(|(p, t, _)| *p == pid && *t == ty.as_str()) {
+                            Some((_, _, sum)) => *sum += v,
+                            None => by_pid_engine.push((pid, ty.as_str(), v)),
+                        }
+                    }
+                }
             }
         }
         let mut best_v = 0.0f64;
         let mut best_t = String::new();
+        let mut best_raw_ty = "";
         for (ty, v) in groups {
             if v > best_v {
                 best_v = v;
+                best_raw_ty = ty;
                 best_t = translate_engine(ty);
             }
         }
+        let mut top_pid: Option<(u32, f64)> = None;
+        for (pid, ty, v) in &by_pid_engine {
+            if (!best_raw_ty.is_empty() && *ty != best_raw_ty) || *v < 1.0 {
+                continue;
+            }
+            if top_pid.map(|(_, pv)| *v > pv).unwrap_or(true) {
+                top_pid = Some((*pid, *v));
+            }
+        }
+        self.gpu_top_proc = top_pid.and_then(|(pid, v)| {
+            let name = self.pid_name_cache.entry(pid).or_insert_with(|| {
+                crate::procs::process_name_for_pid(pid).unwrap_or_else(|| format!("PID {pid}"))
+            });
+            Some((name.clone(), (v as f32).clamp(0.0, 100.0)))
+        });
         ((best_v as f32).clamp(0.0, 100.0), best_t)
     }
     fn view(&self) -> MonState {
@@ -829,9 +868,15 @@ impl Monitor {
             batt_max_w: self.batt_max_w,
             disks: self.last_disks.clone(),
             nics: self.last_nics.clone(),
-            thermal_power: self.sensor_hist.summary(self.core_vid_v, self.tjmax_c, PL1_W.load(Ordering::Relaxed)),
+            thermal_power: self.sensor_hist.summary(
+                self.core_vid_v,
+                self.tjmax_c,
+                PL1_W.load(Ordering::Relaxed),
+                self.power_limits.clone(),
+            ),
             pawnio_status,
             gpu_extra: self.last_gpu_extra.clone(),
+            gpu_top_proc: self.gpu_top_proc.clone(),
             batt: self.last_batt.clone(),
             self_cpu: SELF_CPU.load(Ordering::Relaxed),
             self_mem_mb: SELF_MEM.load(Ordering::Relaxed),
@@ -896,7 +941,7 @@ impl Monitor {
                 dash.to_string()
             };
             let tc = if self.temp_c.is_finite() { format!("{:.0} °C", self.temp_c) } else { "— °C".to_string() };
-            let pw = if self.power_w.is_finite() { format!("{:.0} W", self.power_w) } else { "— W".to_string() };
+            let pw = if self.power_w.is_finite() { format!("{:.0} W（含核显）", self.power_w) } else { "— W".to_string() };
             format!("{g} · {tc} · {pw}")
         } else {
             let a = avg(&self.cpu);
@@ -1001,6 +1046,12 @@ fn fmt_counter(h: usize) -> Option<f64> {
     Some(v.d)
 }
 
+
+fn extract_gpu_pid(path: &str) -> Option<u32> {
+    let (_, rest) = path.split_once("pid_")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
 
 fn translate_engine(ty: &str) -> String {
     match ty {
@@ -1279,17 +1330,18 @@ impl SensorRuntime {
         read_msr(&self.module, msr)
     }
 
-    /// PKG_POWER_LIMIT: PL1 watts = bits 14:0 × RAPL power unit.
-    fn pl1_watts(&self) -> Option<f32> {
-        let raw = self.read(MSR_PKG_LIMIT).ok()?;
-        let unit_raw = self.read(MSR_RAPL_UNIT).ok()?;
-        let power_unit = 0.5f64.powi((unit_raw & 0xF) as i32);
-        let pl1 = (raw & 0x7FFF) as f64 * power_unit;
-        if pl1 > 0.0 && pl1 < 500.0 {
-            Some(pl1 as f32)
-        } else {
-            None
-        }
+    /// PKG_POWER_LIMIT (0x610) + RAPL_POWER_UNIT (0x606) + active throttle reasons (0x1B1 / 0x64F).
+    fn power_limits(&self) -> crate::telemetry::sensors::PowerLimits {
+        const MSR_PERF_LIMIT_REASONS: u64 = 0x64F;
+        let mut lim = match (self.read(MSR_PKG_LIMIT), self.read(MSR_RAPL_UNIT)) {
+            (Ok(raw), Ok(unit_raw)) => crate::telemetry::sensors::decode_pkg_power_limit(raw, unit_raw),
+            _ => crate::telemetry::sensors::PowerLimits::default(),
+        };
+        lim.throttle_reasons = crate::telemetry::sensors::decode_throttle_reasons(
+            self.read(MSR_PKG_THERM).ok(),
+            self.read(MSR_PERF_LIMIT_REASONS).ok(),
+        );
+        lim
     }
 
     /// One sample: package temp (hottest-core fallback), RAPL package power

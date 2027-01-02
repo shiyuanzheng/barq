@@ -141,16 +141,18 @@ pub fn page(
                 .gap(px(space::MD))
                 .flex_wrap()
                 .child(hz_row)
-                .child(btn(
-                    "dev-fnr-test",
-                    "轮换刷新率 (Fn+R)",
-                    false,
-                    disp.supported_hz.len() >= 2 && !hz_pending,
-                    cx.listener(move |_, _, _, cx| {
-                        actions::cycle_display_hz(&sl_cycle);
-                        cx.notify();
-                    }),
-                )),
+                .when(disp.supported_hz.len() > 2, |d| {
+                    d.child(btn(
+                        "dev-fnr-test",
+                        "按轮换池切换",
+                        false,
+                        !hz_pending,
+                        cx.listener(move |_, _, _, cx| {
+                            actions::cycle_display_hz(&sl_cycle);
+                            cx.notify();
+                        }),
+                    ))
+                }),
         )
         .child(
             div()
@@ -169,9 +171,11 @@ pub fn page(
                         .text_size(px(fs::META))
                         .line_height(px(lh::META))
                         .text_color(tok::muted())
-                        .child("轮换档位 · 与系统 Fn+R 轮换同步（不改分辨率/DPI）"),
+                        .child("支持与系统 Fn+R 同步轮换刷新率（不改分辨率与缩放）"),
                 )
-                .child(div().flex_shrink_0().child(pool_row)),
+                .when(disp.supported_hz.len() > 2, |d| {
+                    d.child(div().flex_shrink_0().child(pool_row))
+                }),
         );
 
     // 2. Eye-care color temperature
@@ -183,7 +187,7 @@ pub fn page(
 
     let sl_k_dec = slow.clone();
     let sl_k_inc = slow.clone();
-    let k_clamped = custom_k.clamp(3400, 6000);
+    let k_clamped = custom_k.clamp(3400, 6500);
     let mut slider_bar = div()
         .flex_1()
         .min_w(px(180.))
@@ -191,8 +195,8 @@ pub fn page(
         .flex()
         .items_center()
         .gap(px(2.));
-    let active_step = ((k_clamped.saturating_sub(3400) + 50) / 100).min(26);
-    for step_idx in 0..=26u32 {
+    let active_step = ((k_clamped.saturating_sub(3400) + 50) / 100).min(31);
+    for step_idx in 0..=31u32 {
         let k = 3400 + step_idx * 100;
         let filled = step_idx <= active_step;
         let is_thumb = step_idx == active_step;
@@ -246,9 +250,9 @@ pub fn page(
                     "dev-eyek-inc",
                     "+100K",
                     false,
-                    !eye_pending && k_clamped < 6000,
+                    !eye_pending && k_clamped < 6500,
                     cx.listener(move |_, _, _, cx| {
-                        let next = (k_clamped + 100).min(6000);
+                        let next = (k_clamped + 100).min(6500);
                         actions::set_eyecare(EyeCareMode::Custom, Some(next), &sl_k_inc);
                         cx.notify();
                     }),
@@ -265,12 +269,12 @@ pub fn page(
                 .text_color(tok::faint())
                 .child("3400K（暖黄）")
                 .child(format!("当前 {k_clamped}K（点击刻度条或 ±100K 微调）"))
-                .child("6000K（自然白）"),
+                .child("6500K（标准白）"),
         );
 
     let sl_sched = slow.clone();
     let cur_k_label = match eye_mode {
-        EyeCareMode::Off => "6500K · 原始 Gamma".into(),
+        EyeCareMode::Off => "6500K · 出厂默认".into(),
         EyeCareMode::EyeCare => "5200K · 柔和护眼".into(),
         EyeCareMode::Warm => "4000K · 深度暖屏".into(),
         EyeCareMode::Custom => format!("{custom_k}K · 自定义"),
@@ -427,7 +431,7 @@ pub fn page(
         ))
         .child(row_desc(
             "键盘背光",
-            Some("ThinkBook EnergyDrv 键盘背光控制（三档直写回读）。"),
+            Some("三档调节键盘背光亮度。"),
             seg(
                 "dev-kbd-seg",
                 &["关", "低", "高"],
@@ -451,16 +455,18 @@ pub fn page(
                 .flex()
                 .items_center()
                 .gap(px(space::SM))
-                .child(seg(
-                    "dev-saver-mode",
-                    &["平衡", "极省"],
-                    if snap.saver_mode == "aggressive" { 1 } else { 0 },
-                    cx,
-                    move |i, _| {
-                        let m = if i == 1 { "aggressive" } else { "balanced" };
-                        actions::set_saver(true, Some(m), &snap_svm, &slow_svm);
-                    },
-                ))
+                .when(saver_on, |d| {
+                    d.child(seg(
+                        "dev-saver-mode",
+                        &["平衡", "极省"],
+                        if snap.saver_mode == "aggressive" { 1 } else { 0 },
+                        cx,
+                        move |i, _| {
+                            let m = if i == 1 { "aggressive" } else { "balanced" };
+                            actions::set_saver(true, Some(m), &snap_svm, &slow_svm);
+                        },
+                    ))
+                })
                 .child(barq_switch(
                     "dev-saver-sw",
                     saver_on,
@@ -478,13 +484,14 @@ pub fn page(
         .flex()
         .flex_col()
         .gap(px(space::MD))
+        .pb(px(space::XXL))
         .child(page_title("设备控制", ""))
-        .child(sect("显示与护眼", "原生 Win32 刷新率与 Gamma 色温", ""))
+        .child(sect("显示与护眼", "屏幕刷新率与护眼色温", ""))
         .child(refresh_panel)
         .child(eyecare_panel)
         .child(sect("系统主题自动切换", "系统级全局浅/深色调度（独立于 Barq 外观，主窗口关闭依然生效）", ""))
         .child(light_switch_panel(cx))
-        .child(sect("机身硬件开关", "UEFI 与 EnergyDrv 硬件写入", ""))
+        .child(sect("机身硬件开关", "固件与快捷键控制", ""))
         .child(hw_controls)
 }
 
@@ -550,7 +557,7 @@ fn light_switch_panel(cx: &mut Context<BarqApp>) -> impl IntoElement {
 
     body = body.child(row_desc(
         "系统浅深色自动切换",
-        Some("由后台守护进程定时执行，开机/唤醒自动校准，写入 Personalize 并广播回读验证。"),
+        Some("由后台守护进程按计划自动切换，开机或唤醒后自动校准。"),
         div()
             .flex()
             .items_center()
@@ -569,16 +576,16 @@ fn light_switch_panel(cx: &mut Context<BarqApp>) -> impl IntoElement {
                     .hover(|s| s.bg(tok::wash_hover()))
                     .active(|s| s.bg(tok::wash_pressed()))
                     .child(
-                        Icon::new(if sys_dark { IconName::Moon } else { IconName::Sun })
+                        Icon::new(if sys_dark { IconName::Sun } else { IconName::Moon })
                             .size(px(13.))
-                            .text_color(if sys_dark { tok::accent() } else { tok::amber() }),
+                            .text_color(if sys_dark { tok::amber() } else { tok::accent() }),
                     )
                     .child(
                         div()
                             .text_size(px(fs::META))
                             .line_height(px(lh::META))
                             .text_color(tok::text())
-                            .child(if sys_dark { "切至浅色" } else { "切至深色" }),
+                            .child(if sys_dark { "立即切浅色" } else { "立即切深色" }),
                     )
                     .on_click(cx.listener(|_, _, window, cx| {
                         let _ = ls::toggle_manual("devices");
@@ -604,7 +611,7 @@ fn light_switch_panel(cx: &mut Context<BarqApp>) -> impl IntoElement {
 
     body = body.child(row_desc(
         "切换范围",
-        Some("控制写入 AppsUseLightTheme（应用）与 SystemUsesLightTheme（任务栏/系统）。"),
+        Some("选择同步切换应用与任务栏，或仅切换其中一项。"),
         seg("ls-scope-seg", &["应用与系统", "仅应用", "仅系统"], scope.idx(), cx, |i, cx| {
             let sc = TargetScope::from_idx(i);
             ls::set_target_scope(sc);

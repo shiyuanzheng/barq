@@ -55,6 +55,7 @@ pub fn page(
         .flex()
         .flex_col()
         .gap(px(space::MD))
+        .pb(px(space::XXL))
         .child(
             div()
                 .flex()
@@ -221,7 +222,7 @@ fn recovery_hero(
                     false,
                     tok::accent_fill(),
                     cx.listener(move |_, _, _, cx| {
-                        let cur = crate::net::monitor_on();
+                        let cur = crate::settings::get_bool("net_monitor", true);
                         actions::toggle_net_monitor(!cur, &snap_net);
                         cx.notify();
                     }),
@@ -425,8 +426,14 @@ fn speedtest_dashboard(
         500.0
     } else if peak_val > 100.0 {
         200.0
-    } else {
+    } else if peak_val > 50.0 {
         100.0
+    } else if peak_val > 25.0 {
+        50.0
+    } else if peak_val > 10.0 {
+        25.0
+    } else {
+        10.0
     };
     let ymax = gauge_scale_max;
     let frac = (gauge_val / gauge_scale_max).clamp(0.0, 1.0) as f32;
@@ -488,25 +495,44 @@ fn speedtest_dashboard(
                 .gap(px(space::SM))
                 .child(
                     div()
-                        .text_size(px(fs::SECTION))
-                        .line_height(px(lh::SECTION))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tok::text())
-                        .child("网络测速"),
-                )
-                .child(
-                    div()
-                        .font(mono_font())
-                        .text_size(px(fs::META))
-                        .line_height(px(lh::META))
-                        .text_color(match st.phase {
-                            SpeedPhase::Done => tok::green(),
-                            SpeedPhase::Error => tok::red(),
-                            SpeedPhase::Download => tok::metric_net(),
-                            SpeedPhase::Upload => tok::green(),
-                            _ => tok::faint(),
-                        })
-                        .child(phase_label),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::SM))
+                                .child(
+                                    div()
+                                        .text_size(px(fs::SECTION))
+                                        .line_height(px(lh::SECTION))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tok::text())
+                                        .child("节点下载速度"),
+                                )
+                                .child(
+                                    div()
+                                        .font(mono_font())
+                                        .text_size(px(fs::META))
+                                        .line_height(px(lh::META))
+                                        .text_color(match st.phase {
+                                            SpeedPhase::Done => tok::green(),
+                                            SpeedPhase::Error => tok::red(),
+                                            SpeedPhase::Download => tok::metric_net(),
+                                            SpeedPhase::Upload => tok::green(),
+                                            _ => tok::faint(),
+                                        })
+                                        .child(phase_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(fs::META))
+                                .line_height(px(lh::META))
+                                .text_color(tok::faint())
+                                .child("测量当前节点下载/上传速率（受镜像限速与代理路由影响，非宽带签约测速）"),
+                        ),
                 )
                 .child(div().flex_1())
                 .child(if running {
@@ -701,7 +727,7 @@ fn speedtest_dashboard(
                         ),
                 )
                 .when_some(valid_history.first().copied(), |d, r| {
-                    let d_s = r.down_mbps.map(|v| format!("↓{v:.1}")).unwrap_or_else(|| "↓—".into());
+                    let d_s = r.down_mbps.map(|v| format!("{} · ↓{v:.1}", r.timestamp)).unwrap_or_else(|| format!("{} · ↓—", r.timestamp));
                     let u_s = r.up_mbps.filter(|&v| v >= 0.05).map(|v| format!("↑{v:.1}")).unwrap_or_else(|| "↑—".into());
                     let l_s = r.latency_ms.map(|v| format!("{v:.0}ms")).unwrap_or_else(|| "—".into());
                     d.child(

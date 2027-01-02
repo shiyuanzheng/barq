@@ -564,36 +564,172 @@ fn st_metric_tile(label: &str, value: &str, val_color: gpui_kit::Hsla) -> impl I
 struct PaletteAction {
     label: &'static str,
     group: &'static str,
+    icon: IconName,
+    keywords: &'static str,
+    active_mode: Option<&'static str>,
     run: fn(&Arc<Mutex<Snapshot>>, &Arc<Mutex<Slow>>),
+}
+
+fn palette_matches(a: &PaletteAction, q_lower: &str) -> bool {
+    if q_lower.is_empty() {
+        return true;
+    }
+    a.label.to_lowercase().contains(q_lower)
+        || a.group.to_lowercase().contains(q_lower)
+        || a.keywords.to_lowercase().contains(q_lower)
 }
 
 fn palette_actions() -> Vec<PaletteAction> {
     use tray::pages::*;
     vec![
-        PaletteAction { label: "切换到节能模式", group: "性能", run: |s, l| actions::switch_mode("saving", "ui", s, l) },
-        PaletteAction { label: "切换到均衡模式", group: "性能", run: |s, l| actions::switch_mode("intelligent", "ui", s, l) },
-        PaletteAction { label: "切换到野兽模式", group: "性能", run: |s, l| actions::switch_mode("performance", "ui", s, l) },
-        PaletteAction { label: "打开概览", group: "页面", run: |_, _| { tray::PAGE.store(OVERVIEW, Ordering::Relaxed); } },
-        PaletteAction { label: "打开性能", group: "页面", run: |_, _| { tray::PAGE.store(PERF, Ordering::Relaxed); } },
-        PaletteAction { label: "打开网络", group: "页面", run: |_, _| { tray::PAGE.store(NETWORK, Ordering::Relaxed); } },
-        PaletteAction { label: "打开电源与电池", group: "页面", run: |_, _| { tray::PAGE.store(POWER, Ordering::Relaxed); } },
-        PaletteAction { label: "打开音视频", group: "页面", run: |_, _| { tray::PAGE.store(AV, Ordering::Relaxed); } },
-        PaletteAction { label: "打开硬件信息", group: "页面", run: |_, _| { tray::PAGE.store(HARDWARE, Ordering::Relaxed); } },
-        PaletteAction { label: "打开设备控制", group: "页面", run: |_, _| { tray::PAGE.store(DEVICES, Ordering::Relaxed); } },
+        PaletteAction {
+            label: "节能模式",
+            group: "性能",
+            icon: IconName::Zap,
+            keywords: "jieneng saving power eco battery",
+            active_mode: Some("saving"),
+            run: |s, l| actions::switch_mode("saving", "ui", s, l),
+        },
+        PaletteAction {
+            label: "均衡模式",
+            group: "性能",
+            icon: IconName::Zap,
+            keywords: "junheng intelligent balanced auto",
+            active_mode: Some("intelligent"),
+            run: |s, l| actions::switch_mode("intelligent", "ui", s, l),
+        },
+        PaletteAction {
+            label: "野兽模式",
+            group: "性能",
+            icon: IconName::Zap,
+            keywords: "yeshou performance turbo geek beast",
+            active_mode: Some("performance"),
+            run: |s, l| actions::switch_mode("performance", "ui", s, l),
+        },
+        PaletteAction {
+            label: "打开概览",
+            group: "页面",
+            icon: IconName::LayoutDashboard,
+            keywords: "gailan overview home",
+            active_mode: None,
+            run: |_, _| { tray::PAGE.store(OVERVIEW, Ordering::Relaxed); },
+        },
+        PaletteAction {
+            label: "打开性能",
+            group: "页面",
+            icon: IconName::Zap,
+            keywords: "xingneng perf cpu",
+            active_mode: None,
+            run: |_, _| { tray::PAGE.store(PERF, Ordering::Relaxed); },
+        },
+        PaletteAction {
+            label: "打开网络",
+            group: "页面",
+            icon: IconName::Wifi,
+            keywords: "wangluo network wifi speedtest",
+            active_mode: None,
+            run: |_, _| { tray::PAGE.store(NETWORK, Ordering::Relaxed); },
+        },
+        PaletteAction {
+            label: "打开电源与电池",
+            group: "页面",
+            icon: IconName::BatteryCharging,
+            keywords: "dianyuan dianchi power battery",
+            active_mode: None,
+            run: |_, _| { tray::PAGE.store(POWER, Ordering::Relaxed); },
+        },
+        PaletteAction {
+            label: "打开音视频",
+            group: "页面",
+            icon: IconName::Volume2,
+            keywords: "yinshipin audio video dolby",
+            active_mode: None,
+            run: |_, _| { tray::PAGE.store(AV, Ordering::Relaxed); },
+        },
+        PaletteAction {
+            label: "打开硬件信息",
+            group: "页面",
+            icon: IconName::Cpu,
+            keywords: "yingjian hardware telemetry",
+            active_mode: None,
+            run: |_, _| { tray::PAGE.store(HARDWARE, Ordering::Relaxed); },
+        },
+        PaletteAction {
+            label: "打开设备控制",
+            group: "页面",
+            icon: IconName::SlidersHorizontal,
+            keywords: "shebei devices display eyecare",
+            active_mode: None,
+            run: |_, _| { tray::PAGE.store(DEVICES, Ordering::Relaxed); },
+        },
         PaletteAction {
             label: "打开驱动更新",
             group: "页面",
+            icon: IconName::Download,
+            keywords: "qudong driver update",
+            active_mode: None,
             run: |_, l| {
                 l.lock().unwrap_or_else(|e| e.into_inner()).hw_tab = 2;
                 tray::PAGE.store(HARDWARE, Ordering::Relaxed);
             },
         },
-        PaletteAction { label: "打开清理", group: "页面", run: |_, _| { tray::PAGE.store(CLEAN, Ordering::Relaxed); } },
-        PaletteAction { label: "打开设置", group: "页面", run: |_, _| { tray::PAGE.store(SETTINGS, Ordering::Relaxed); } },
-        PaletteAction { label: "轮换屏幕刷新率 (Fn+R)", group: "显示", run: |_, l| actions::cycle_display_hz(l) },
+        PaletteAction {
+            label: "打开清理",
+            group: "页面",
+            icon: IconName::Trash,
+            keywords: "qingli clean disk",
+            active_mode: None,
+            run: |_, _| { tray::PAGE.store(CLEAN, Ordering::Relaxed); },
+        },
+        PaletteAction {
+            label: "打开设置",
+            group: "页面",
+            icon: IconName::Settings,
+            keywords: "shezhi settings config",
+            active_mode: None,
+            run: |_, _| { tray::PAGE.store(SETTINGS, Ordering::Relaxed); },
+        },
+        PaletteAction {
+            label: "轮换屏幕刷新率 (Fn+R)",
+            group: "显示",
+            icon: IconName::Monitor,
+            keywords: "shuaxinlv hz refresh fnr display",
+            active_mode: None,
+            run: |_, l| actions::cycle_display_hz(l),
+        },
+        PaletteAction {
+            label: "切换杜比音效开关",
+            group: "音频",
+            icon: IconName::Volume2,
+            keywords: "dubi dolby audio sound",
+            active_mode: None,
+            run: |s, l| {
+                let cur = effective_bool(l, "dolby", s.lock().unwrap_or_else(|e| e.into_inner()).dolby_on);
+                actions::set_dolby(!cur, s, l);
+            },
+        },
+        PaletteAction {
+            label: "轮换键盘背光（关/低/高）",
+            group: "设备",
+            icon: IconName::Sun,
+            keywords: "jianpan beiguang kbd backlight",
+            active_mode: None,
+            run: |s, l| {
+                let cur = effective_str(l, "kbd_bl", &s.lock().unwrap_or_else(|e| e.into_inner()).kbd_bl);
+                let next = match cur.as_str() {
+                    "off" => "low",
+                    "low" => "high",
+                    _ => "off",
+                };
+                actions::set_kbd_bl(next, s, l);
+            },
+        },
         PaletteAction {
             label: "切换系统浅色 / 深色模式",
             group: "外观",
+            icon: IconName::Moon,
+            keywords: "qianse shense theme dark light switch",
+            active_mode: None,
             run: |_, _| {
                 std::thread::spawn(|| {
                     let _ = crate::light_switch::toggle_manual("palette");
@@ -603,6 +739,9 @@ fn palette_actions() -> Vec<PaletteAction> {
         PaletteAction {
             label: "切换到系统浅色模式",
             group: "外观",
+            icon: IconName::Sun,
+            keywords: "qianse light theme",
+            active_mode: None,
             run: |_, _| {
                 std::thread::spawn(|| {
                     let _ = crate::light_switch::force_theme(false, "palette");
@@ -612,16 +751,32 @@ fn palette_actions() -> Vec<PaletteAction> {
         PaletteAction {
             label: "切换到系统深色模式",
             group: "外观",
+            icon: IconName::Moon,
+            keywords: "shense dark theme",
+            active_mode: None,
             run: |_, _| {
                 std::thread::spawn(|| {
                     let _ = crate::light_switch::force_theme(true, "palette");
                 });
             },
         },
-        PaletteAction { label: "网络诊断", group: "网络", run: |_, l| actions::start_diag(l) },
+        PaletteAction {
+            label: "网络诊断",
+            group: "网络",
+            icon: IconName::Activity,
+            keywords: "zhenduan diag network",
+            active_mode: None,
+            run: |_, l| {
+                actions::start_diag(l);
+                tray::PAGE.store(NETWORK, Ordering::Relaxed);
+            },
+        },
         PaletteAction {
             label: "打开网络测速",
             group: "网络",
+            icon: IconName::Wifi,
+            keywords: "cesu speedtest network",
+            active_mode: None,
             run: |_, _| {
                 tray::PAGE.store(NETWORK, Ordering::Relaxed);
             },
@@ -629,6 +784,9 @@ fn palette_actions() -> Vec<PaletteAction> {
         PaletteAction {
             label: "临时充满一次",
             group: "电源",
+            icon: IconName::BatteryCharging,
+            keywords: "chongman full charge battery",
+            active_mode: None,
             run: |s, l| {
                 let charge = s.lock().unwrap_or_else(|e| e.into_inner()).charge.clone();
                 actions::full_once(&charge, l);
@@ -637,6 +795,9 @@ fn palette_actions() -> Vec<PaletteAction> {
         PaletteAction {
             label: "清理扫描",
             group: "维护",
+            icon: IconName::Trash,
+            keywords: "qingli saomiao clean scan",
+            active_mode: None,
             run: |_, l| {
                 tray::PAGE.store(CLEAN, Ordering::Relaxed);
                 pages::cleanup::start_scan(l);
@@ -645,6 +806,9 @@ fn palette_actions() -> Vec<PaletteAction> {
         PaletteAction {
             label: "打开事件日志文件",
             group: "日志",
+            icon: IconName::File,
+            keywords: "rizhi log events",
+            active_mode: None,
             run: |_, _| {
                 crate::ffi::open_in_explorer(&events::log_path());
             },
@@ -657,7 +821,7 @@ pub fn palette_run_selected(snap: &Arc<Mutex<Snapshot>>, slow: &Arc<Mutex<Slow>>
     let (q, idx) = {
         let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
         g.request_close_palette();
-        let q = g.palette_query.trim().to_string();
+        let q = g.palette_query.trim().to_lowercase();
         let idx = g.palette_idx;
         g.palette_idx = 0;
         (q, idx)
@@ -665,7 +829,7 @@ pub fn palette_run_selected(snap: &Arc<Mutex<Snapshot>>, slow: &Arc<Mutex<Slow>>
     let acts = palette_actions();
     let matched: Vec<PaletteAction> = acts
         .into_iter()
-        .filter(|a| q.is_empty() || a.label.contains(&q) || a.group.contains(&q))
+        .filter(|a| palette_matches(a, &q))
         .collect();
     if !matched.is_empty() {
         let clamped = idx.min(matched.len() - 1);
@@ -690,17 +854,23 @@ pub fn palette(
     if !open && !closing {
         return None;
     }
-    let q = query.trim().to_string();
+    let cur_perf = {
+        let raw = snap.lock().unwrap_or_else(|e| e.into_inner()).perf;
+        let eff = effective_str(slow, "perf", raw);
+        if eff == "geek" { "performance".to_string() } else { eff }
+    };
+    let q_lower = query.trim().to_lowercase();
     let acts = palette_actions();
     let matched: Vec<(usize, &PaletteAction)> = acts
         .iter()
         .enumerate()
-        .filter(|(_, a)| q.is_empty() || a.label.contains(&q) || a.group.contains(&q))
+        .filter(|(_, a)| palette_matches(a, &q_lower))
         .collect();
+    let matched_count = matched.len();
     let selected_idx = if matched.is_empty() { 0 } else { raw_idx.min(matched.len() - 1) };
     let slow_scrim = slow.clone();
     let display_query = if query.is_empty() {
-        "搜索命令或页面".to_string()
+        "搜索命令、页面或拼音（如 cesu / dolby）".to_string()
     } else {
         query.clone()
     };
@@ -735,7 +905,7 @@ pub fn palette(
             .child(
                 div()
                     .relative()
-                    .w(px(480.))
+                    .w(px(500.))
                     .flex()
                     .flex_col()
                     .bg(tok::overlay())
@@ -758,7 +928,7 @@ pub fn palette(
                     )
                     .child(
                         div()
-                            .max_h(px(320.))
+                            .max_h(px(340.))
                             .overflow_y_scrollbar()
                             .p(px(space::SM))
                             .flex()
@@ -776,6 +946,16 @@ pub fn palette(
                             })
                             .children(matched.into_iter().enumerate().map(|(pos, (i, a))| {
                                 let is_sel = pos == selected_idx;
+                                let is_active_mode = a.active_mode == Some(cur_perf.as_str());
+                                let label_txt = if a.active_mode.is_some() {
+                                    if is_active_mode {
+                                        format!("{}（当前）", a.label)
+                                    } else {
+                                        format!("切换到{}", a.label)
+                                    }
+                                } else {
+                                    a.label.to_string()
+                                };
                                 let s_arc = snap.clone();
                                 let sl = slow.clone();
                                 let run = a.run;
@@ -804,12 +984,23 @@ pub fn palette(
                                     .when(!is_sel, |d| d.hover(|s| s.bg(tok::wash_hover())).active(|s| s.bg(tok::wash_pressed())))
                                     .focus_visible(|s| s.border_1().border_color(tok::focus_ring()))
                                     .child(
+                                        Icon::new(if is_active_mode { IconName::Check } else { a.icon })
+                                            .size(px(14.))
+                                            .text_color(if is_active_mode {
+                                                tok::green()
+                                            } else if is_sel {
+                                                tok::accent()
+                                            } else {
+                                                tok::faint()
+                                            }),
+                                    )
+                                    .child(
                                         div()
                                             .flex_1()
                                             .text_size(px(fs::BODY)).line_height(px(lh::BODY))
-                                            .text_color(if is_sel { tok::text() } else { tok::muted() })
-                                            .when(is_sel, |d| d.font_weight(FontWeight::MEDIUM))
-                                            .child(a.label),
+                                            .text_color(if is_sel || is_active_mode { tok::text() } else { tok::muted() })
+                                            .when(is_sel || is_active_mode, |d| d.font_weight(FontWeight::MEDIUM))
+                                            .child(label_txt),
                                     )
                                     .child(div().text_size(px(fs::META)).line_height(px(lh::META)).text_color(tok::faint()).child(a.group))
                                     .when(is_sel, |d| d.child(keycap("Enter")))
@@ -827,6 +1018,7 @@ pub fn palette(
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap(px(space::MD))
                             .px(px(space::LG))
                             .py(px(space::SM))
@@ -836,7 +1028,12 @@ pub fn palette(
                             .font(mono_font())
                             .text_size(px(fs::META)).line_height(px(lh::META))
                             .text_color(tok::faint())
-                            .child("↑↓ 选择 · Enter 执行 · Esc 关闭"),
+                            .child("↑↓ 选择 · Enter 执行 · Esc 关闭")
+                            .child(format!(
+                                "{}{}",
+                                if matched_count > 8 { "可滚动 · " } else { "" },
+                                format!("共 {matched_count} 项")
+                            )),
                     )
                     .with_animation(
                         SharedString::from(format!("palette-box-{phase}")),

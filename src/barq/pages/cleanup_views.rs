@@ -209,6 +209,7 @@ pub(super) fn regular_tab(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) ->
                                 .px(px(space::SM))
                                 .py(px(space::SM))
                                 .rounded(px(radius::SM))
+                                .when(!has_paths, |d| d.opacity(0.55))
                                 .when(has_paths, |d| {
                                     d.cursor_pointer()
                                         .hover(|s| s.bg(tok::wash_hover()))
@@ -1415,18 +1416,22 @@ pub(super) fn footer(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> impl
                     )
                     .into_any_element()
                 })
-                .when(sel_count > 0 && !busy && !confirm_del, |d| {
+                .when(!busy && !confirm_del, |d| {
                     d.child(
                         div()
                             .font(mono_font())
                             .text_size(px(fs::SUB))
                             .line_height(px(lh::SUB))
-                            .text_color(tok::muted())
-                            .child(format!(
-                                "已选 {} / 当前视图共 {}",
-                                clean::fmt_size(sel_bytes),
-                                clean::fmt_size(total_bytes)
-                            )),
+                            .text_color(if sel_count > 0 { tok::muted() } else { tok::faint() })
+                            .child(if sel_count > 0 {
+                                format!(
+                                    "已选 {} / 当前视图共 {}",
+                                    clean::fmt_size(sel_bytes),
+                                    clean::fmt_size(total_bytes)
+                                )
+                            } else {
+                                format!("已选 0 B / 当前视图共 {}（勾选后可移至回收站）", clean::fmt_size(total_bytes))
+                            }),
                     )
                 })
                 .when(busy && !busy_msg.is_empty(), |d| {
@@ -1440,11 +1445,16 @@ pub(super) fn footer(slow: &Arc<Mutex<Slow>>, cx: &mut Context<BarqApp>) -> impl
                 }),
         )
         .when_some(last_result, |d, res| {
+            let color = if res.contains("权限不足") || res.contains("移入失败") || res.contains("均正被程序占用") {
+                tok::amber()
+            } else {
+                tok::green()
+            };
             d.child(
                 div()
                     .text_size(px(fs::META))
                     .line_height(px(lh::META))
-                    .text_color(tok::green())
+                    .text_color(color)
                     .child(res),
             )
         })

@@ -142,10 +142,15 @@ fn pill_tag(text: &str) -> impl IntoElement {
         .child(text.to_string())
 }
 
-fn build_device_list(snap: &Snapshot) -> Vec<DeviceItem> {
+fn build_device_list(
+    snap: &Snapshot,
+    show_virtual_nics: bool,
+    active_id: &str,
+) -> (Vec<DeviceItem>, usize) {
     let m = &snap.mon;
     let c = &m.cards;
     let mut items = Vec::with_capacity(6 + m.disks.len() + m.nics.len());
+    let mut virtual_nic_count = 0usize;
 
     // 1. CPU
     let cpu_metric = if c.cpu_big == "…" {
@@ -247,6 +252,14 @@ fn build_device_list(snap: &Snapshot) -> Vec<DeviceItem> {
         });
     } else {
         for n in &m.nics {
+            let is_virtual = n.kind != "wifi" && n.kind != "ethernet";
+            if is_virtual {
+                virtual_nic_count += 1;
+            }
+            let id = format!("net:{}", n.luid);
+            if is_virtual && !show_virtual_nics && active_id != id {
+                continue;
+            }
             let total_bps = n.rx_bps.max(0.0) + n.tx_bps.max(0.0);
             let ymax = adaptive_rate_ymax(&n.total_hist, 64.0 * 1024.0);
             let kind_lbl = match n.kind {
@@ -255,7 +268,7 @@ fn build_device_list(snap: &Snapshot) -> Vec<DeviceItem> {
                 _ => "虚拟网卡",
             };
             items.push(DeviceItem {
-                id: format!("net:{}", n.luid),
+                id,
                 title: n.alias.clone(),
                 metric: fmt_rate(total_bps),
                 sub: format!("{} · {}", kind_lbl, fmt_link_speed(n.link_speed_bps)),
@@ -272,10 +285,13 @@ fn build_device_list(snap: &Snapshot) -> Vec<DeviceItem> {
     } else {
         format!("{}%", c.gpu_big)
     };
-    let gpu_sub = if m.gpu_ded_mb.is_finite() && m.gpu_ded_mb > 0.0 {
+    let gpu_model = crate::hwinfo::hw().gpu;
+    let gpu_sub = if !gpu_model.is_empty() {
+        gpu_model
+    } else if m.gpu_ded_mb.is_finite() && m.gpu_ded_mb > 0.0 {
         format!("显存 {:.0} MB", m.gpu_ded_mb)
     } else {
-        "集成 / 独立图形".into()
+        "图形处理器".into()
     };
     items.push(DeviceItem {
         id: "gpu".into(),
@@ -306,7 +322,7 @@ fn build_device_list(snap: &Snapshot) -> Vec<DeviceItem> {
         ymax: 100.0,
     });
 
-    items
+    (items, virtual_nic_count)
 }
 
 pub fn view(
@@ -315,22 +331,24 @@ pub fn view(
     content_width: f32,
     cx: &mut Context<super::BarqApp>,
 ) -> impl IntoElement {
-    let (active_id, tab, from_overview) = {
+    let (active_id, tab, from_overview, virtual_nics_expanded) = {
         let g = slow.lock().unwrap_or_else(|e| e.into_inner());
         (
             g.detail_device.clone().unwrap_or_else(|| "cpu".to_string()),
             g.detail_tab.min(1),
             g.detail_from_overview,
+            g.virtual_nics_expanded,
         )
     };
 
-    let devices = build_device_list(snap);
+    let (devices, virtual_nic_count) = build_device_list(snap, virtual_nics_expanded, &active_id);
     // Argus rail_view.rs::SIDE_DEFAULT = 248px (tightens to 216px on narrow windows)
     let left_w = if content_width < 880.0 { 216.0 } else { 248.0 };
 
     let slow_back = slow.clone();
     let slow_list = slow.clone();
     let slow_seg = slow.clone();
+    let slow_vnic = slow.clone();
 
     let (header_title, header_model) = resolve_header(snap, &active_id);
 
@@ -500,7 +518,45 @@ pub fn view(
                             cx.notify();
                         }))
                 })),
-        );
+        )
+        .when(virtual_nic_count > 0, |d| {
+            d.child(
+                div()
+                    .id("telemetry-toggle-virtual-nics")
+                    .h(px(30.))
+                    .px(px(space::SM))
+                    .rounded(px(radius::SM))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::XS))
+                    .text_size(px(fs::META))
+                    .line_height(px(lh::META))
+                    .text_color(tok::muted())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tok::wash_hover()).text_color(tok::text()))
+                    .active(|s| s.bg(tok::wash_pressed()))
+                    .child(
+                        Icon::new(if virtual_nics_expanded {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(px(12.))
+                        .text_color(tok::faint()),
+                    )
+                    .child(if virtual_nics_expanded {
+                        format!("收起虚拟网卡 ({virtual_nic_count})")
+                    } else {
+                        format!("展开虚拟网卡 ({virtual_nic_count})")
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let mut g = slow_vnic.lock().unwrap_or_else(|e| e.into_inner());
+                        g.virtual_nics_expanded = !virtual_nics_expanded;
+                        cx.notify();
+                    })),
+            )
+        })
+        .pb(px(space::XXL));
 
     let detail_body: gpui_kit::AnyElement = if active_id == "cpu" {
         cpu_detail(snap, slow, tab, content_width - left_w, cx).into_any_element()
@@ -528,6 +584,7 @@ pub fn view(
         .flex_col()
         .gap(px(space::MD))
         .pr(px(4.))
+        .pb(px(space::XXL))
         .overflow_y_scrollbar()
         .child(
             div()
@@ -1319,7 +1376,12 @@ fn mem_detail(snap: &Snapshot, tab: usize) -> impl IntoElement {
                                 } else {
                                     format!("{:.0} MB", p.ws_mb)
                                 };
-                                kv_row(&p.name, mb)
+                                let label = if p.name.eq_ignore_ascii_case("Memory Compression") {
+                                    "内存压缩（系统）"
+                                } else {
+                                    p.name.as_str()
+                                };
+                                kv_row(label, mb)
                             })),
                     )
                 }),
@@ -1666,6 +1728,11 @@ fn gpu_detail(snap: &Snapshot, tab: usize) -> impl IntoElement {
         .clock_mhz
         .map(|c| format!("{c} MHz"))
         .unwrap_or_else(|| "—".into());
+    let top_proc_str = m
+        .gpu_top_proc
+        .as_ref()
+        .map(|(name, pct)| format!("{name} ({pct:.0}%)"))
+        .unwrap_or_else(|| "—".into());
 
     if tab == 1 {
         return div().flex().flex_col().gap(px(space::MD)).child(
@@ -1676,6 +1743,7 @@ fn gpu_detail(snap: &Snapshot, tab: usize) -> impl IntoElement {
                         .flex()
                         .flex_col()
                         .child(kv_row("型号", if model.is_empty() { "—".into() } else { model.to_string() }))
+                        .child(kv_row("占用最高进程", top_proc_str))
                         .child(kv_row("专用显存占用", vram_str))
                         .child(kv_row("核心频率", clk_str))
                         .child(kv_row("GPU 温度", temp_str))
@@ -1708,14 +1776,29 @@ fn gpu_detail(snap: &Snapshot, tab: usize) -> impl IntoElement {
             ))
             .child(
                 div()
-                    .grid()
-                    .grid_cols(4)
-                    .gap(px(space::MD))
-                    .pt(px(4.))
-                    .child(stat_cell("利用率", util_str, Some(tok::metric_gpu())))
-                    .child(stat_cell("专用显存", vram_str, None))
-                    .child(stat_cell("温度", temp_str, None))
-                    .child(stat_cell("功耗", power_str, None)),
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::SM))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(4)
+                            .gap(px(space::MD))
+                            .pt(px(4.))
+                            .child(stat_cell("利用率", util_str, Some(tok::metric_gpu())))
+                            .child(stat_cell("专用显存", vram_str, None))
+                            .child(stat_cell("温度", temp_str, None))
+                            .child(stat_cell("功耗", power_str, None)),
+                    )
+                    .when(m.gpu_top_proc.is_some(), |d| {
+                        d.child(
+                            div()
+                                .pt(px(6.))
+                                .border_t_1()
+                                .border_color(tok::border())
+                                .child(stat_cell("占用最高进程", top_proc_str, None)),
+                        )
+                    }),
             ),
     )
 }

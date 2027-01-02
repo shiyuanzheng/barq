@@ -35,6 +35,19 @@ fn cached_audio_endpoints() -> (Option<media::AudioEndpointState>, Option<media:
     (out_ep, in_ep)
 }
 
+fn cached_elevoc_running() -> bool {
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    const TTL: Duration = Duration::from_secs(10);
+    if let Some((at, running)) = *CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
+        if at.elapsed() < TTL {
+            return running;
+        }
+    }
+    let running = media::elevoc_service_running();
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), running));
+    running
+}
+
 fn invalidate_audio_cache() {
     *AUDIO_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -201,9 +214,11 @@ pub fn page(
                                 .gap(px(space::MD))
                                 .flex_shrink_0()
                                 .when(dolby_avail, |d| {
-                                    d.child(ghost_btn(
+                                    d.child(btn(
                                         "av-open-dolby",
-                                        "Dolby Access",
+                                        "打开 Dolby Access",
+                                        false,
+                                        true,
                                         |_, _, _| {
                                             media::open_dolby_access();
                                         },
@@ -266,7 +281,7 @@ pub fn page(
                         })),
                 ),
         )
-        .child(sect("系统音频设备", "Windows Core Audio 实时同步", ""))
+        .child(sect("系统音频设备", "系统音量与静音实时同步", ""))
         .child({
             let (out_ep, in_ep) = cached_audio_endpoints();
             let out_desc = out_ep
@@ -310,7 +325,7 @@ pub fn page(
                                     .items_center()
                                     .gap(px(space::XS))
                                     .child(status_dot(if muted { tok::amber() } else { tok::green() }))
-                                    .child(row_val(if muted { "已静音" } else { "已开启" }))
+                                    .child(row_val(if muted { "已静音" } else { "未静音" }))
                                     .child(barq_switch(
                                         "av-out-mute-sw",
                                         !muted,
@@ -357,7 +372,7 @@ pub fn page(
                                     .items_center()
                                     .gap(px(space::XS))
                                     .child(status_dot(if muted { tok::amber() } else { tok::green() }))
-                                    .child(row_val(if muted { "已静音" } else { "已开启" }))
+                                    .child(row_val(if muted { "已静音" } else { "未静音" }))
                                     .child(barq_switch(
                                         "av-mic-mute-sw",
                                         !muted,
@@ -389,9 +404,24 @@ pub fn page(
         .child(sect("显示与音频增强", "", ""))
         .child(
             rows()
+                .child({
+                    let elevoc_on = cached_elevoc_running();
+                    row_desc(
+                        "麦克风降噪（Elevoc）",
+                        Some(if elevoc_on {
+                            "检测到 Elevoc 降噪服务运行中；该服务未公开单人/多人/会议增强切换接口，当前由驱动默认策略管理，暂不支持切换"
+                        } else {
+                            "未检测到 Elevoc 麦克风降噪服务，当前由系统默认录音链路处理"
+                        }),
+                        status_badge(
+                            if elevoc_on { "驱动策略托管" } else { "未运行" },
+                            if elevoc_on { tok::accent() } else { tok::muted() },
+                        ),
+                    )
+                })
                 .child(row_desc(
                     "扬声器降噪",
-                    Some("关闭系统音频增强 · 切换会重启音频服务约 1 秒"),
+                    Some("开启后关闭系统音频增强效果（保留人声原始输出），切换会重启音频服务约 1 秒"),
                     barq_switch(
                         "av-denoise-sw",
                         denoise_on,
@@ -412,18 +442,23 @@ pub fn page(
                 ))
                 .child(row_desc(
                     "超级分辨率",
-                    Some("由 Intel 显卡控制中心管理（视频页开启）"),
+                    Some("当前开关状态未向第三方公开 · 请在 Intel 显卡控制中心视频页查看或开启"),
                     if snap.vsr_avail {
-                        btn(
-                            "av-open-intel",
-                            "打开 Intel 显卡控制中心",
-                            false,
-                            true,
-                            |_, _, _| {
-                                media::open_intel_graphics();
-                            },
-                        )
-                        .into_any_element()
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .child(status_badge("状态未知", tok::muted()))
+                            .child(btn(
+                                "av-open-intel",
+                                "打开 Intel 显卡控制中心",
+                                false,
+                                true,
+                                |_, _, _| {
+                                    media::open_intel_graphics();
+                                },
+                            ))
+                            .into_any_element()
                     } else {
                         row_val("本机不支持").into_any_element()
                     },

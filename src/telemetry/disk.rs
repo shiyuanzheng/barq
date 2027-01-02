@@ -55,7 +55,6 @@ pub struct DiskSnapshot {
     pub available_spare_pct: Option<u8>,
     pub power_on_hours: Option<u64>,
     pub rw_hist: Vec<f32>,
-    pub read_hist: Vec<f32>,
     pub write_hist: Vec<f32>,
 }
 
@@ -78,7 +77,6 @@ struct DiskEntry {
     write_bps: f32,
     active_pct: f32,
     rw_hist: VecDeque<f32>,
-    read_hist: VecDeque<f32>,
     write_hist: VecDeque<f32>,
 }
 
@@ -156,7 +154,6 @@ impl DiskTracker {
                     d.write_bps = w;
                     d.active_pct = act;
                     let rw = if r.is_finite() && w.is_finite() { r + w } else { f32::NAN };
-                    push_cap(&mut d.read_hist, r);
                     push_cap(&mut d.write_hist, w);
                     push_cap(&mut d.rw_hist, rw);
                 }
@@ -191,7 +188,6 @@ impl DiskTracker {
                     available_spare_pct: d.available_spare_pct,
                     power_on_hours: d.power_on_hours,
                     rw_hist: d.rw_hist.iter().copied().collect(),
-                    read_hist: d.read_hist.iter().copied().collect(),
                     write_hist: d.write_hist.iter().copied().collect(),
                 }
             })
@@ -260,7 +256,6 @@ impl DiskTracker {
                 write_bps: f32::NAN,
                 active_pct: f32::NAN,
                 rw_hist: VecDeque::new(),
-                read_hist: VecDeque::new(),
                 write_hist: VecDeque::new(),
             });
         }

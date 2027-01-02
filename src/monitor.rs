@@ -17,7 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-const CAP: usize = 60;
+// 80 samples: the 60s chart window plus display lag needs samples older than
+// the window's left edge, otherwise the left endpoint saw-tooths every second
+// (oldest sample drops exactly at the edge) and the curve jitters there.
+const CAP: usize = 80;
 static CORES: OnceLock<usize> = OnceLock::new();
 
 // Scratch channels written by the sampler tick, drained by view().

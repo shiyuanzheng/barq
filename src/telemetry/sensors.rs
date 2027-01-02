@@ -16,7 +16,10 @@
 use crate::ffi::{CloseHandle, CreateFileW, INVALID_HANDLE_VALUE, wide};
 use std::collections::VecDeque;
 
-const CAP: usize = 60;
+// 80 samples: the 60s chart window plus display lag needs samples older than
+// the window's left edge, otherwise the left endpoint saw-tooths every second
+// (oldest sample drops exactly at the edge) and the curve jitters there.
+const CAP: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PawnIoStatus {

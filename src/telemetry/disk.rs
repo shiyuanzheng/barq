@@ -21,7 +21,10 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-const CAP: usize = 60;
+// 80 samples: the 60s chart window plus display lag needs samples older than
+// the window's left edge, otherwise the left endpoint saw-tooths every second
+// (oldest sample drops exactly at the edge) and the curve jitters there.
+const CAP: usize = 80;
 const HEALTH_REFRESH: Duration = Duration::from_secs(30);
 
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;

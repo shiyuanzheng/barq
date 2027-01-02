@@ -17,6 +17,7 @@ use crate::ffi::{
     GetLastError, HANDLE, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
     RegQueryValueExW, wide,
 };
+use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -57,8 +58,6 @@ pub struct CatalogEntry {
     pub release_date: String,
     pub is_bios: bool,
     pub is_hidden: bool,
-    pub compat_fallback: bool,
-    pub os_build_rule: Option<String>,
     pub installer_url: Option<String>,
     pub installer_sha256: Option<String>,
     pub installer_size_bytes: Option<u64>,
@@ -75,14 +74,6 @@ impl CatalogEntry {
                 RuleStatus::UpdateAvailable | RuleStatus::PrereqMismatch | RuleStatus::UpToDate
             )
     }
-
-    pub fn eligible_for_install_all(&self) -> bool {
-        self.status == RuleStatus::UpdateAvailable
-            && !self.is_bios
-            && !self.is_hidden
-            && !self.compat_fallback
-            && self.installer_url.is_some()
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,7 +83,6 @@ pub struct CatalogScanResult {
     pub os_build: u32,
     pub used_win11_fallback: bool,
     pub entries: Vec<CatalogEntry>,
-    pub scanned_at: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1318,17 +1308,6 @@ fn friendly_category(raw: &str) -> String {
     }
 }
 
-fn find_os_build_rule(node: &XmlNode) -> Option<String> {
-    if node.tag == "_WindowsBuildVersion" {
-        return node.child_text("Version");
-    }
-    for c in &node.children {
-        if let Some(r) = find_os_build_rule(c) {
-            return Some(r);
-        }
-    }
-    None
-}
 
 fn parse_descriptor_entry(
     loc: &str,
@@ -1390,8 +1369,6 @@ fn parse_descriptor_entry(
         .and_then(|f| f.child_text("Size"))
         .and_then(|s| s.parse::<u64>().ok());
 
-    let os_build_rule = root.child("Dependencies").and_then(find_os_build_rule);
-
     let (status, installed_version, matched_rule_ver, notice) = eval_package_status(
         &root,
         &pkg_version,
@@ -1415,8 +1392,6 @@ fn parse_descriptor_entry(
         release_date,
         is_bios,
         is_hidden,
-        compat_fallback: used_fallback,
-        os_build_rule,
         installer_url,
         installer_sha256,
         installer_size_bytes,
@@ -1514,20 +1489,253 @@ pub fn scan_catalog() -> Result<CatalogScanResult, String> {
         RuleStatus::NotApplicable => 4,
     });
 
-    let ts = crate::events::fmt_time(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    );
     Ok(CatalogScanResult {
         mtm,
         os_tag,
         os_build: build,
         used_win11_fallback: used_fallback,
         entries,
-        scanned_at: ts,
     })
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptOpenAlgorithmProvider(
+        ph_algorithm: *mut *mut c_void,
+        psz_alg_id: *const u16,
+        psz_implementation: *const u16,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptCloseAlgorithmProvider(h_algorithm: *mut c_void, dw_flags: u32) -> i32;
+    fn BCryptGetProperty(
+        h_object: *mut c_void,
+        psz_property: *const u16,
+        pb_output: *mut u8,
+        cb_output: u32,
+        pcb_result: *mut u32,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptCreateHash(
+        h_algorithm: *mut c_void,
+        ph_hash: *mut *mut c_void,
+        pb_hash_object: *mut u8,
+        cb_hash_object: u32,
+        pb_secret: *const u8,
+        cb_secret: u32,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptHashData(
+        h_hash: *mut c_void,
+        pb_input: *const u8,
+        cb_input: u32,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptFinishHash(
+        h_hash: *mut c_void,
+        pb_output: *mut u8,
+        cb_output: u32,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptDestroyHash(h_hash: *mut c_void) -> i32;
+}
+
+#[repr(C)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+struct WintrustFileInfo {
+    cb_struct: u32,
+    pcwsz_file_path: *const u16,
+    h_file: HANDLE,
+    pg_known_subject: *const Guid,
+}
+
+#[repr(C)]
+struct WintrustData {
+    cb_struct: u32,
+    p_policy_callback_data: *mut c_void,
+    p_sip_client_data: *mut c_void,
+    dw_ui_choice: u32,
+    fdw_revocation_checks: u32,
+    dw_union_choice: u32,
+    p_file: *mut WintrustFileInfo,
+    dw_state_action: u32,
+    h_wvt_state_data: HANDLE,
+    pwsz_url_reference: *mut u16,
+    dw_prov_flags: u32,
+    dw_ui_context: u32,
+    p_signature_settings: *mut c_void,
+}
+
+#[link(name = "wintrust")]
+extern "system" {
+    fn WinVerifyTrust(hwnd: *mut c_void, pg_action_id: *const Guid, p_wvt_data: *mut c_void) -> i32;
+}
+
+/// Stream-hash a local file using native Windows CNG (`bcrypt.dll`) SHA-256.
+fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+
+    struct AlgGuard(*mut c_void);
+    impl Drop for AlgGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { let _ = BCryptCloseAlgorithmProvider(self.0, 0); }
+            }
+        }
+    }
+    struct HashGuard(*mut c_void);
+    impl Drop for HashGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { let _ = BCryptDestroyHash(self.0); }
+            }
+        }
+    }
+
+    let mut alg_ptr: *mut c_void = std::ptr::null_mut();
+    let alg_name = wide("SHA256");
+    let st = unsafe {
+        BCryptOpenAlgorithmProvider(&mut alg_ptr, alg_name.as_ptr(), std::ptr::null(), 0)
+    };
+    if st != 0 {
+        return Err(format!("CNG SHA256 初始化失败 (0x{:08X})", st as u32));
+    }
+    let _alg = AlgGuard(alg_ptr);
+
+    let prop_name = wide("ObjectLength");
+    let mut obj_len: u32 = 0;
+    let mut cb_out: u32 = 0;
+    let st = unsafe {
+        BCryptGetProperty(
+            alg_ptr,
+            prop_name.as_ptr(),
+            (&mut obj_len as *mut u32).cast::<u8>(),
+            std::mem::size_of::<u32>() as u32,
+            &mut cb_out,
+            0,
+        )
+    };
+    if st != 0 || obj_len == 0 {
+        return Err(format!("CNG ObjectLength 查询失败 (0x{:08X})", st as u32));
+    }
+
+    let mut hash_obj = vec![0u8; obj_len as usize];
+    let mut hash_ptr: *mut c_void = std::ptr::null_mut();
+    let st = unsafe {
+        BCryptCreateHash(
+            alg_ptr,
+            &mut hash_ptr,
+            hash_obj.as_mut_ptr(),
+            obj_len,
+            std::ptr::null(),
+            0,
+            0,
+        )
+    };
+    if st != 0 {
+        return Err(format!("CNG 创建哈希上下文失败 (0x{:08X})", st as u32));
+    }
+    let _hash = HashGuard(hash_ptr);
+
+    let mut file = std::fs::File::open(path).map_err(|e| format!("无法打开待校验文件: {e}"))?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读取待校验文件失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let st = unsafe { BCryptHashData(hash_ptr, buf.as_ptr(), n as u32, 0) };
+        if st != 0 {
+            return Err(format!("CNG 计算哈希失败 (0x{:08X})", st as u32));
+        }
+    }
+
+    let mut digest = [0u8; 32];
+    let st = unsafe { BCryptFinishHash(hash_ptr, digest.as_mut_ptr(), digest.len() as u32, 0) };
+    if st != 0 {
+        return Err(format!("CNG 完成哈希失败 (0x{:08X})", st as u32));
+    }
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02X}");
+    }
+    Ok(hex)
+}
+
+/// Verify Windows Authenticode signature natively via `wintrust.dll::WinVerifyTrust`.
+fn verify_authenticode_signature(path: &std::path::Path) -> Result<(), String> {
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WINTRUST_ACTION_GENERIC_VERIFY_V2: Guid = Guid {
+        data1: 0x00AA_C56B,
+        data2: 0xCD44,
+        data3: 0x11D0,
+        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+    };
+
+    let path_w = wide(&path.to_string_lossy());
+    let mut file_info = WintrustFileInfo {
+        cb_struct: std::mem::size_of::<WintrustFileInfo>() as u32,
+        pcwsz_file_path: path_w.as_ptr(),
+        h_file: std::ptr::null_mut(),
+        pg_known_subject: std::ptr::null(),
+    };
+    let mut data = WintrustData {
+        cb_struct: std::mem::size_of::<WintrustData>() as u32,
+        p_policy_callback_data: std::ptr::null_mut(),
+        p_sip_client_data: std::ptr::null_mut(),
+        dw_ui_choice: WTD_UI_NONE,
+        fdw_revocation_checks: WTD_REVOKE_NONE,
+        dw_union_choice: WTD_CHOICE_FILE,
+        p_file: &mut file_info,
+        dw_state_action: WTD_STATEACTION_VERIFY,
+        h_wvt_state_data: std::ptr::null_mut(),
+        pwsz_url_reference: std::ptr::null_mut(),
+        dw_prov_flags: 0,
+        dw_ui_context: 0,
+        p_signature_settings: std::ptr::null_mut(),
+    };
+
+    let status = unsafe {
+        WinVerifyTrust(
+            INVALID_HANDLE_VALUE,
+            &WINTRUST_ACTION_GENERIC_VERIFY_V2,
+            (&mut data as *mut WintrustData).cast::<c_void>(),
+        )
+    };
+    // Always release WVT state data before returning.
+    data.dw_state_action = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = WinVerifyTrust(
+            INVALID_HANDLE_VALUE,
+            &WINTRUST_ACTION_GENERIC_VERIFY_V2,
+            (&mut data as *mut WintrustData).cast::<c_void>(),
+        );
+    }
+
+    if status == 0 {
+        return Ok(());
+    }
+    let code = status as u32;
+    let reason = match code {
+        0x800B_0100 => "未包含数字签名",
+        0x800B_0101 => "签名证书已过期",
+        0x800B_0109 => "签名根证书不受信任",
+        0x800B_010C => "签名证书已被吊销",
+        0x8009_6010 => "文件摘要与签名不匹配",
+        _ => "签名无效或不受信任",
+    };
+    Err(format!("{reason} (0x{code:08X})"))
 }
 
 /// Download a verified catalog package to `%TEMP%\BarqDrivers\`, check SHA-256
@@ -1564,38 +1772,21 @@ pub fn download_verify_and_launch(entry: &CatalogEntry) -> Result<PathBuf, Strin
         return Err("安装包下载失败".into());
     }
 
-    // 2. Verify SHA-256 if declared in Lenovo descriptor XML
+    // 2. Verify SHA-256 natively via Win32 CNG (bcrypt.dll) if declared in Lenovo descriptor XML
     if let Some(expected) = &entry.installer_sha256 {
-        let ps = format!(
-            "(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash",
-            dest.to_string_lossy().replace('\'', "''")
-        );
-        let h_out = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps])
-            .creation_flags(0x0800_0000)
-            .output()
-            .map_err(|e| format!("校验哈希失败: {e}"))?;
-        let actual = String::from_utf8_lossy(&h_out.stdout).trim().to_string();
+        let actual = sha256_file_hex(&dest).inspect_err(|_| {
+            let _ = std::fs::remove_file(&dest);
+        })?;
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = std::fs::remove_file(&dest);
             return Err("安装包 SHA-256 完整性校验失败（已自动删除文件）".into());
         }
     }
 
-    // 3. Mandatory Windows Authenticode digital signature check
-    let ps_sig = format!(
-        "$s = Get-AuthenticodeSignature -LiteralPath '{}'; \"$($s.Status)|$($s.SignerCertificate.Subject)\"",
-        dest.to_string_lossy().replace('\'', "''")
-    );
-    let sig_out = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps_sig])
-        .creation_flags(0x0800_0000)
-        .output()
-        .map_err(|e| format!("数字签名校验失败: {e}"))?;
-    let sig_txt = String::from_utf8_lossy(&sig_out.stdout).trim().to_string();
-    if !sig_txt.starts_with("Valid|") {
+    // 3. Mandatory Windows Authenticode digital signature check via wintrust.dll
+    if let Err(reason) = verify_authenticode_signature(&dest) {
         let _ = std::fs::remove_file(&dest);
-        return Err(format!("安装包数字签名校验未通过（{sig_txt}），已拒绝执行并删除"));
+        return Err(format!("安装包数字签名校验未通过（{reason}），已拒绝执行并删除"));
     }
 
     // 4. Launch verified official installer (interactive so user sees vendor progress)
@@ -1610,7 +1801,7 @@ mod tests {
     use super::{
         InstalledDriver, RuleStatus, SysContext, cmp_versions, extract_mtm,
         matches_bios_level, matches_build_rule, matches_version_rule, normalize_driver_date,
-        parse_descriptor_entry, sanitize_catalog_error,
+        parse_descriptor_entry, sanitize_catalog_error, sha256_file_hex,
     };
 
     #[test]
@@ -1825,6 +2016,18 @@ mod tests {
         let dns = sanitize_catalog_error("Could not resolve host (code=Some(6))");
         assert!(!dns.contains("Some("));
         assert!(dns.contains("网络") || dns.contains("解析"));
+    }
+
+    #[test]
+    fn sha256_file_hex_matches_nist_vector() {
+        let tmp = std::env::temp_dir().join(format!("barq_sha256_test_{}.bin", std::process::id()));
+        std::fs::write(&tmp, b"abc").expect("write temp test file");
+        let digest = sha256_file_hex(&tmp).expect("cng sha256 should succeed");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            digest,
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        );
     }
 }
 

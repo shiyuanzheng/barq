@@ -23,13 +23,14 @@ pub fn spawn(snap: Arc<Mutex<Snapshot>>, slow: Arc<Mutex<Slow>>, drv: Option<ene
         let mut temp_alerted = false;
         let mut batt_alerted = false;
         let mut last_batt_refresh = Instant::now() - Duration::from_secs(300);
+        let mut last_snap_fp: Option<u64> = None;
+        let mut last_snap_save = Instant::now() - Duration::from_secs(60);
         loop {
             let visible = VISIBLE.load(Ordering::Relaxed);
             let interval = sample_interval();
             if !visible || interval <= 0.0 {
                 was_visible = false;
-                let note = if visible { 2 } else { 1 };
-                monitor::publish_meta_last(if visible { 0.0 } else { 5.0 }, note);
+                monitor::publish_sample_secs(if visible { 0.0 } else { 5.0 });
                 let (lock, cv) = &VIS_WAKE;
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
@@ -66,9 +67,7 @@ pub fn spawn(snap: Arc<Mutex<Snapshot>>, slow: Arc<Mutex<Slow>>, drv: Option<ene
             monitor::sample();
             let sample_ts = super::charts::monotonic_ms();
             super::charts::accept_sample(sample_ts, interval);
-            let (sc, sm) = crate::selfstat::sample();
-            let note = if interval <= 0.0 { 2 } else { 0 };
-            monitor::publish_meta(sc, sm, interval, note);
+            monitor::publish_sample_secs(interval);
             if fresh || tick % 2 == 0 {
                 collect_into(&snap, &mut drv, fresh, tick);
             } else {
@@ -77,9 +76,21 @@ pub fn spawn(snap: Arc<Mutex<Snapshot>>, slow: Arc<Mutex<Slow>>, drv: Option<ene
                 g.is_stale = false;
                 g.updated_at = now_epoch_secs();
             }
-            if tick == 0 || tick % 3 == 0 {
-                let clone = snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                save_cached_snapshot(&clone);
+            {
+                let (fp, should_save) = {
+                    let g = snap.lock().unwrap_or_else(|e| e.into_inner());
+                    let fp = snapshot_static_fingerprint(&g);
+                    let dirty = tick == 0
+                        || last_snap_fp != Some(fp)
+                        || last_snap_save.elapsed() >= Duration::from_secs(30);
+                    (fp, dirty)
+                };
+                if should_save {
+                    let clone = snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    save_cached_snapshot(&clone);
+                    last_snap_fp = Some(fp);
+                    last_snap_save = Instant::now();
+                }
             }
             if tick == 0 {
                 super::log(&format!("first live sample completed in {} ms", t_sample.elapsed().as_millis()));
@@ -147,9 +158,32 @@ fn wait_power_event(timeout_ms: u32) -> bool {
     unsafe { WaitForSingleObject(h, timeout_ms) == WAIT_OBJECT_0 }
 }
 
+fn snapshot_static_fingerprint(s: &Snapshot) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.perf.hash(&mut h);
+    s.usb.hash(&mut h);
+    s.charge.hash(&mut h);
+    s.battery.hash(&mut h);
+    s.on_battery.hash(&mut h);
+    s.saver_on.hash(&mut h);
+    s.saver_mode.hash(&mut h);
+    s.net_monitor.hash(&mut h);
+    s.repair_count.hash(&mut h);
+    s.dolby_avail.hash(&mut h);
+    s.dolby_on.hash(&mut h);
+    s.dolby_profile.hash(&mut h);
+    s.vsr_avail.hash(&mut h);
+    s.denoise_on.hash(&mut h);
+    s.flip.hash(&mut h);
+    s.fn_lock.hash(&mut h);
+    s.kbd_bl.hash(&mut h);
+    h.finish()
+}
+
 fn collect_into(snap: &Arc<Mutex<Snapshot>>, drv: &mut Option<DrvHandle>, fresh: bool, tick: u64) {
     let page = tray::PAGE.load(Ordering::Relaxed);
-    let read_flip = fresh || tick == 0 || page == POWER || page == OVERVIEW;
+    let read_flip = fresh || tick == 0 || page == DEVICES;
     let mut inner = drv.take().map(|d| d.0);
     let mut s = collect(read_flip, &mut inner);
     *drv = inner.map(DrvHandle);

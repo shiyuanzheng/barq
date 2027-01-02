@@ -330,8 +330,10 @@ fn telemetry_grid(
         .unwrap_or_else(|| "net:0".to_string());
 
     // Fixed low-saturation metric identity colors (Argus discipline: invariant across accent changes).
-    struct CardSpec {
+    struct CardSpec<'a> {
         key: &'static str,
+        slot: &'static str,
+        secondary_slot: Option<&'static str>,
         target_id: String,
         label: &'static str,
         big: String,
@@ -342,8 +344,8 @@ fn telemetry_grid(
         scale: String,
         badge: Option<(&'static str, Hsla)>,
         color: Hsla,
-        series: Vec<f32>,
-        secondary_series: Option<Vec<f32>>,
+        series: &'a [f32],
+        secondary_series: Option<&'a [f32]>,
         ymax: f32,
         warn: bool,
     }
@@ -369,6 +371,8 @@ fn telemetry_grid(
     let cards = vec![
         CardSpec {
             key: "cpu",
+            slot: "ov_cpu",
+            secondary_slot: None,
             target_id: "cpu".into(),
             label: "CPU",
             big: if c.cpu_big == "…" { "—".into() } else { c.cpu_big.clone() },
@@ -379,13 +383,15 @@ fn telemetry_grid(
             scale: "100%".into(),
             badge: if cpu_warn { Some(("告警", tok::amber())) } else { None },
             color: if cpu_warn { tok::amber() } else { tok::metric_cpu() },
-            series: m.cpu.clone(),
+            series: &m.cpu,
             secondary_series: None,
             ymax: 100.0,
             warn: cpu_warn,
         },
         CardSpec {
             key: "mem",
+            slot: "ov_mem",
+            secondary_slot: None,
             target_id: "mem".into(),
             label: "内存",
             big: if c.mem_big == "…" { "—".into() } else { c.mem_big.clone() },
@@ -396,13 +402,15 @@ fn telemetry_grid(
             scale: mem_total_gb,
             badge: if mem_warn && !banner_shown { Some(("告警", tok::amber())) } else { None },
             color: if mem_warn { tok::amber() } else { tok::metric_mem() },
-            series: m.mem.clone(),
+            series: &m.mem,
             secondary_series: None,
             ymax: 100.0,
             warn: mem_warn,
         },
         CardSpec {
             key: "disk",
+            slot: "ov_disk",
+            secondary_slot: None,
             target_id: first_disk_id,
             label: "磁盘",
             big: if c.disk_big == "…" { "—".into() } else { c.disk_big.clone() },
@@ -413,13 +421,15 @@ fn telemetry_grid(
             scale: crate::telemetry::scale::fmt_rate_ceiling(c.disk_ymax),
             badge: disk_badge,
             color: tok::metric_disk(),
-            series: m.rw.clone(),
+            series: &m.rw,
             secondary_series: None,
             ymax: c.disk_ymax.max(1.0),
             warn: false,
         },
         CardSpec {
             key: "net",
+            slot: "ov_net_rx",
+            secondary_slot: Some("ov_net_tx"),
             target_id: first_net_id,
             label: "网络",
             big: if c.net_big == "…" { "—".into() } else { c.net_big.clone() },
@@ -437,13 +447,15 @@ fn telemetry_grid(
             scale: crate::telemetry::scale::fmt_rate_ceiling(c.net_ymax),
             badge: None,
             color: tok::metric_net(),
-            series: m.net_rx.clone(),
-            secondary_series: Some(m.net_tx.clone()),
+            series: &m.net_rx,
+            secondary_series: Some(&m.net_tx),
             ymax: c.net_ymax.max(1.0),
             warn: false,
         },
         CardSpec {
             key: "gpu",
+            slot: "ov_gpu",
+            secondary_slot: None,
             target_id: "gpu".into(),
             label: "GPU",
             big: gpu_big,
@@ -454,13 +466,15 @@ fn telemetry_grid(
             scale: "100%".into(),
             badge: None,
             color: tok::metric_gpu(),
-            series: m.gpu.clone(),
+            series: &m.gpu,
             secondary_series: None,
             ymax: 100.0,
             warn: false,
         },
         CardSpec {
             key: "batt",
+            slot: "ov_batt",
+            secondary_slot: None,
             target_id: "batt".into(),
             label: "电池",
             big: batt,
@@ -471,7 +485,7 @@ fn telemetry_grid(
             scale: "100%".into(),
             badge: if snap.on_battery { Some(("电池", tok::amber())) } else { None },
             color: if snap.on_battery { tok::amber() } else { tok::metric_batt() },
-            series: m.batt_hist.clone(),
+            series: &m.batt_hist,
             secondary_series: None,
             ymax: 100.0,
             warn: false,
@@ -479,6 +493,7 @@ fn telemetry_grid(
     ];
 
     let slow2 = slow.clone();
+    let snap_rev = SNAP_REV.load(std::sync::atomic::Ordering::Relaxed);
     // Argus-calibrated 6-card telemetry grid: 8px card radius, 16px horizontal padding,
     // 13px Regular title + top-right scale/action, 34px Light (330) hero number with
     // baseline-aligned unit (+3px), 12px muted context line, subtle fading scale hairline,
@@ -494,12 +509,6 @@ fn telemetry_grid(
             let slow_pawn = slow2.clone();
             let key_static = card.key;
             let target_id = card.target_id.clone();
-            let ts_series = if card.key == "batt" {
-                let end_ms = m.sample_ts.last().copied().unwrap_or_else(charts::monotonic_ms);
-                charts::synthetic_series(&card.series, end_ms, 60_000.0)
-            } else {
-                crate::monitor::zip_series(&m.sample_ts, &card.series)
-            };
             let use_live = card.key != "batt";
             let show_pawnio_pill = key_static == "cpu" && !sensor_on;
             div()
@@ -653,11 +662,13 @@ fn telemetry_grid(
                         .min_h(px(54.))
                         .pt(px(2.))
                         .w_full()
-                        .child(if let Some(sec) = card.secondary_series {
-                            let sec_series = crate::monitor::zip_series(&m.sample_ts, &sec);
-                            charts::argus_dual_sparkline(
-                                ts_series,
-                                sec_series,
+                        .child(if let (Some(sec), Some(sec_slot)) = (card.secondary_series, card.secondary_slot) {
+                            charts::argus_dual_sparkline_cached(
+                                card.slot,
+                                sec_slot,
+                                snap_rev,
+                                || crate::monitor::zip_series(&m.sample_ts, card.series),
+                                || crate::monitor::zip_series(&m.sample_ts, sec),
                                 0.0,
                                 card.ymax as f64,
                                 card.color,
@@ -667,8 +678,18 @@ fn telemetry_grid(
                             )
                             .into_any_element()
                         } else {
-                            charts::argus_sparkline(
-                                ts_series,
+                            let is_batt = card.key == "batt";
+                            charts::argus_sparkline_cached(
+                                card.slot,
+                                snap_rev,
+                                || {
+                                    if is_batt {
+                                        let end_ms = m.sample_ts.last().copied().unwrap_or_else(charts::monotonic_ms);
+                                        charts::synthetic_series(card.series, end_ms, 60_000.0)
+                                    } else {
+                                        crate::monitor::zip_series(&m.sample_ts, card.series)
+                                    }
+                                },
                                 0.0,
                                 card.ymax as f64,
                                 card.color,

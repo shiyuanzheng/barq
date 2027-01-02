@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 /// Lightweight cached snapshot metadata for instant cold-start rendering.
 #[derive(Clone, Debug, Default)]
 pub struct PendingOp {
-    pub label: &'static str,
     pub target_str: Option<String>,
     pub target_bool: Option<bool>,
     pub started_at: Option<Instant>,
@@ -611,7 +610,7 @@ impl Slow {
 pub fn begin_pending(
     slow: &Arc<Mutex<Slow>>,
     key: &'static str,
-    label: &'static str,
+    _label: &'static str,
     target_str: Option<String>,
     target_bool: Option<bool>,
 ) -> bool {
@@ -624,7 +623,6 @@ pub fn begin_pending(
     g.pending.insert(
         key,
         PendingOp {
-            label,
             target_str,
             target_bool,
             started_at: Some(Instant::now()),
@@ -697,12 +695,6 @@ pub fn claim_busy(slow: &Arc<Mutex<Slow>>, msg: &str) -> bool {
     true
 }
 
-#[allow(dead_code)]
-pub fn release_busy(slow: &Arc<Mutex<Slow>>) {
-    let mut g = slow.lock().unwrap_or_else(|e| e.into_inner());
-    g.busy = None;
-    g.busy_at = None;
-}
 
 pub fn is_admin() -> bool {
     static V: OnceLock<bool> = OnceLock::new();

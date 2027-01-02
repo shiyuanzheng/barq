@@ -223,12 +223,9 @@ fn gateway() -> Option<String> {
 /// Single diagnostic step (`0..=6`): `(name, detail, ok)`.
 pub fn diag_step(step: usize) -> (&'static str, String, bool) {
     match step {
-        // 0. network hardware: any Up physical adapter
+        // 0. network hardware: any Up physical adapter (native GetIfTable2, zero PowerShell)
         0 => {
-            let ps = "Get-NetAdapter | Where-Object {$_.Status -eq 'Up' -and $_.Virtual -eq $false} | Select-Object -First 1 -ExpandProperty Name";
-            let name = cmd("powershell", &["-NoProfile", "-Command", ps])
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
+            let name = crate::telemetry::net::first_up_physical_adapter().unwrap_or_default();
             let hw_ok = !name.is_empty();
             (
                 "网络硬件",

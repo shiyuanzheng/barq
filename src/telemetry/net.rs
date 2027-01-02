@@ -306,6 +306,46 @@ fn known_speed(bps: u64) -> u64 {
     if bps == u64::MAX { 0 } else { bps }
 }
 
+/// Return the first operational physical (non-virtual) network adapter name via
+/// in-process `GetIfTable2` (<0.3 ms, replaces cold PowerShell `Get-NetAdapter`).
+pub fn first_up_physical_adapter() -> Option<String> {
+    let mut table: *mut MibIfTable2 = std::ptr::null_mut();
+    let rc = unsafe { GetIfTable2(&mut table) };
+    if rc != 0 || table.is_null() {
+        return None;
+    }
+    let rows = unsafe {
+        std::slice::from_raw_parts((*table).table.as_ptr(), (*table).num_entries as usize)
+    };
+    let mut best: Option<(u8, u64, String)> = None;
+    for row in rows {
+        if !wanted(row) {
+            continue;
+        }
+        let alias = utf16z(&row.alias);
+        let desc = utf16z(&row.description);
+        let kind = classify_kind(row, &alias, &desc);
+        if kind == "virtual" {
+            continue;
+        }
+        let rank = if kind == "wifi" { 0u8 } else { 1u8 };
+        let speed = known_speed(row.receive_link_speed).max(known_speed(row.transmit_link_speed));
+        let label = if !alias.is_empty() { alias } else { desc };
+        if label.is_empty() {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((br, bs, _)) => (rank, std::cmp::Reverse(speed)) < (*br, std::cmp::Reverse(*bs)),
+        };
+        if replace {
+            best = Some((rank, speed, label));
+        }
+    }
+    unsafe { FreeMibTable(table as *mut c_void) };
+    best.map(|(_, _, name)| name)
+}
+
 fn classify_kind(row: &MibIfRow2, alias: &str, desc: &str) -> &'static str {
     let hardware = (row.flags & 0x01) != 0;
     let lower_a = alias.to_ascii_lowercase();

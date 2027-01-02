@@ -330,7 +330,82 @@ struct CachedGeometry {
     runs: Vec<(Vec<Cubic>, (f64, f64))>, // (cubics, first_point_fallback)
 }
 
-static GEOMETRY_CACHE: OnceLock<Mutex<HashMap<u64, Arc<CachedGeometry>>>> = OnceLock::new();
+struct GeometryCache {
+    entries: HashMap<u64, (u64, Arc<CachedGeometry>)>,
+    seq: u64,
+}
+
+impl GeometryCache {
+    fn new() -> Self {
+        Self { entries: HashMap::with_capacity(MAX_GEOMETRY_CACHE), seq: 0 }
+    }
+
+    fn get(&mut self, key: u64) -> Option<Arc<CachedGeometry>> {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        if let Some((last_used, geom)) = self.entries.get_mut(&key) {
+            *last_used = seq;
+            return Some(geom.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, key: u64, geom: Arc<CachedGeometry>) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_GEOMETRY_CACHE {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(&k, _)| k)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(key, (self.seq, geom));
+    }
+}
+
+static GEOMETRY_CACHE: OnceLock<Mutex<GeometryCache>> = OnceLock::new();
+
+struct RevSlotEntry {
+    rev: u64,
+    geom: Option<Arc<CachedGeometry>>,
+    last_ts: f64,
+}
+
+static REV_SLOTS: OnceLock<Mutex<HashMap<&'static str, RevSlotEntry>>> = OnceLock::new();
+
+/// Look up precomputed geometry for `(slot, rev)`. When `rev` matches the cached
+/// entry, `build` is NOT called at all, skipping per-frame `Vec` cloning, `zip_series`,
+/// `finite_runs`, hashing, and `GEOMETRY_CACHE` locking on intermediate animation frames.
+fn rev_slot_geometry(
+    slot: &'static str,
+    rev: u64,
+    build: impl FnOnce() -> Vec<(f64, Option<f64>)>,
+) -> (Option<Arc<CachedGeometry>>, f64) {
+    let map = REV_SLOTS.get_or_init(|| Mutex::new(HashMap::with_capacity(16)));
+    {
+        let g = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = g.get(slot) {
+            if entry.rev == rev {
+                return (entry.geom.clone(), entry.last_ts);
+            }
+        }
+    }
+    let series = build();
+    let last_ts = series.last().map(|&(t, _)| t).unwrap_or(0.0);
+    let geom = cached_geometry(&series);
+    map.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        slot,
+        RevSlotEntry {
+            rev,
+            geom: geom.clone(),
+            last_ts,
+        },
+    );
+    (geom, last_ts)
+}
 
 fn cached_geometry(points: &[(f64, Option<f64>)]) -> Option<Arc<CachedGeometry>> {
     let runs = finite_runs(points);
@@ -338,8 +413,8 @@ fn cached_geometry(points: &[(f64, Option<f64>)]) -> Option<Arc<CachedGeometry>>
         return None;
     }
     let key = geometry_key(&runs);
-    let cache = GEOMETRY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+    let cache = GEOMETRY_CACHE.get_or_init(|| Mutex::new(GeometryCache::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
         return Some(hit);
     }
     let built = Arc::new(CachedGeometry {
@@ -352,11 +427,7 @@ fn cached_geometry(points: &[(f64, Option<f64>)]) -> Option<Arc<CachedGeometry>>
             })
             .collect(),
     });
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_GEOMETRY_CACHE {
-        guard.clear();
-    }
-    guard.insert(key, built.clone());
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, built.clone());
     Some(built)
 }
 
@@ -602,10 +673,12 @@ fn paint_series(
     }
 }
 
-/// Overview card sparkline: Argus-style continuous scrolling monotone cubic curve
-/// with top-to-bottom fading area gradient and subtle fading top scale line.
-pub fn argus_sparkline(
-    series: Vec<(f64, Option<f64>)>,
+/// Overview card sparkline keyed by `(slot, SNAP_REV)`: skips series assembly and
+/// geometry hashing completely when `rev` is unchanged across 60 Hz animation frames.
+pub fn argus_sparkline_cached(
+    slot: &'static str,
+    rev: u64,
+    build_series: impl FnOnce() -> Vec<(f64, Option<f64>)>,
     ymin: f64,
     ymax: f64,
     color: Hsla,
@@ -614,8 +687,7 @@ pub fn argus_sparkline(
 ) -> impl IntoElement {
     let min_v = ymin.min(ymax - 1.0);
     let max_v = ymax.max(min_v + 1.0);
-    let geom = cached_geometry(&series);
-    let last_ts = series.last().map(|&(t, _)| t).unwrap_or(0.0);
+    let (geom, last_ts) = rev_slot_geometry(slot, rev, build_series);
 
     div()
         .w_full()
@@ -647,11 +719,14 @@ pub fn argus_sparkline(
         )
 }
 
-/// Dual-series overview sparkline: solid + area gradient for primary (Rx),
-/// dashed without area fill for secondary (Tx).
-pub fn argus_dual_sparkline(
-    primary: Vec<(f64, Option<f64>)>,
-    secondary: Vec<(f64, Option<f64>)>,
+/// Dual-series overview sparkline keyed by `(primary_slot, secondary_slot, SNAP_REV)`:
+/// solid + area gradient for primary (Rx), dashed without area fill for secondary (Tx).
+pub fn argus_dual_sparkline_cached(
+    primary_slot: &'static str,
+    secondary_slot: &'static str,
+    rev: u64,
+    build_primary: impl FnOnce() -> Vec<(f64, Option<f64>)>,
+    build_secondary: impl FnOnce() -> Vec<(f64, Option<f64>)>,
     ymin: f64,
     ymax: f64,
     primary_color: Hsla,
@@ -661,13 +736,9 @@ pub fn argus_dual_sparkline(
 ) -> impl IntoElement {
     let min_v = ymin.min(ymax - 1.0);
     let max_v = ymax.max(min_v + 1.0);
-    let primary_geom = cached_geometry(&primary);
-    let secondary_geom = cached_geometry(&secondary);
-    let last_ts = primary
-        .last()
-        .map(|&(t, _)| t)
-        .or_else(|| secondary.last().map(|&(t, _)| t))
-        .unwrap_or(0.0);
+    let (primary_geom, primary_ts) = rev_slot_geometry(primary_slot, rev, build_primary);
+    let (secondary_geom, secondary_ts) = rev_slot_geometry(secondary_slot, rev, build_secondary);
+    let last_ts = if primary_ts > 0.0 { primary_ts } else { secondary_ts };
 
     div()
         .w_full()
@@ -961,5 +1032,45 @@ mod tests {
             }
             other => panic!("expected Polyline, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn geometry_cache_evicts_oldest_without_clearing_active_entries() {
+        let mut cache = GeometryCache::new();
+        let hot = Arc::new(CachedGeometry { runs: Vec::new() });
+        cache.insert(1, hot.clone());
+        for k in 2..=(MAX_GEOMETRY_CACHE as u64) {
+            cache.insert(k, Arc::new(CachedGeometry { runs: Vec::new() }));
+        }
+        // Touch key=1 so key=2 becomes the least-recently-used entry.
+        assert!(cache.get(1).is_some());
+        cache.insert((MAX_GEOMETRY_CACHE as u64) + 1, Arc::new(CachedGeometry { runs: Vec::new() }));
+        assert_eq!(cache.entries.len(), MAX_GEOMETRY_CACHE);
+        assert!(cache.get(1).is_some(), "hot entry must remain cached");
+        assert!(cache.get(2).is_none(), "oldest untouched entry must be evicted");
+    }
+
+    #[test]
+    fn rev_slot_cache_skips_builder_on_same_rev() {
+        let mut calls = 0usize;
+        let (g1, ts1) = rev_slot_geometry("test_rev_slot", 42, || {
+            calls += 1;
+            vec![(1000.0, Some(10.0)), (2000.0, Some(40.0))]
+        });
+        let (g2, ts2) = rev_slot_geometry("test_rev_slot", 42, || {
+            calls += 1;
+            vec![(3000.0, Some(99.0))]
+        });
+        assert_eq!(calls, 1, "builder must not run on same rev");
+        assert_eq!(ts1, 2000.0);
+        assert_eq!(ts2, 2000.0);
+        assert!(Arc::ptr_eq(g1.as_ref().unwrap(), g2.as_ref().unwrap()));
+
+        let (_g3, ts3) = rev_slot_geometry("test_rev_slot", 43, || {
+            calls += 1;
+            vec![(1000.0, Some(10.0)), (3000.0, Some(60.0))]
+        });
+        assert_eq!(calls, 2, "builder must run when rev advances");
+        assert_eq!(ts3, 3000.0);
     }
 }

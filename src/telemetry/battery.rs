@@ -16,7 +16,6 @@ use std::mem::size_of;
 
 #[derive(Clone, Debug, Default)]
 pub struct BatteryTelemetry {
-    pub present: bool,
     pub name: String,
     pub manufacturer: String,
     pub chemistry: String,
@@ -369,7 +368,7 @@ fn read_from_handle(h: HANDLE) -> BatteryTelemetry {
     };
 
     BatteryTelemetry {
-        present: true,
+
         name: query_string(h, tag, 4),         // BatteryDeviceName
         manufacturer: query_string(h, tag, 6), // BatteryManufactureName
         chemistry,

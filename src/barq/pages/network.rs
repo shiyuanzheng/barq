@@ -404,12 +404,25 @@ fn speedtest_dashboard(
 
     // Live curve + Gauge share one unified scale ceiling so the arc and curve never disagree.
     let has_curve = !st.down_samples.is_empty() || !st.up_samples.is_empty();
-    let max_sample = st
-        .down_samples
-        .iter()
-        .chain(st.up_samples.iter())
-        .copied()
-        .fold(0.0_f32, f32::max) as f64;
+    // Robust peak: instantaneous samples can spike far past the sustained
+    // rate (a single >500 Mbps burst pinned the gauge to 0-1000 while the
+    // result was 1.0 Mbps). Use the 95th percentile of all samples.
+    let max_sample = {
+        let mut all: Vec<f32> = st
+            .down_samples
+            .iter()
+            .chain(st.up_samples.iter())
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        if all.is_empty() {
+            0.0
+        } else {
+            all.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((all.len() as f64 * 0.95) as usize).min(all.len() - 1);
+            all[idx] as f64
+        }
+    };
 
     // Gauge displays current active metric: Upload (green) during Upload, else Download (metric_net blue).
     let is_up = st.phase == SpeedPhase::Upload;

@@ -1219,7 +1219,17 @@ fn read_msr(m: &PawnIoModule, msr: u64) -> Result<u64, ()> {
 }
 
 fn base_clock_mhz() -> u32 {
+    // APERF/MPERF ratio is relative to the base (TSC) frequency, so the
+    // multiplier must be the base clock, not MaxMhz. Using MaxMhz inflated
+    // readings by max/base (e.g. 8.6 GHz shown on a 4.5 GHz part).
+    // CPUID leaf 0x16 EAX[15:0] = processor base frequency in MHz.
     unsafe {
+        if std::arch::x86_64::__cpuid(0).eax >= 0x16 {
+            let base = std::arch::x86_64::__cpuid(0x16).eax & 0xFFFF;
+            if base > 0 {
+                return base;
+            }
+        }
         let mut buf = [0u32; 6 * 64];
         let st = CallNtPowerInformation(
             11,
@@ -1229,7 +1239,7 @@ fn base_clock_mhz() -> u32 {
             (buf.len() * 4) as u32,
         );
         if st == 0 {
-            buf[1] // MaxMhz of the first processor
+            buf[1] // MaxMhz fallback (only when CPUID 0x16 is unavailable)
         } else {
             0
         }
@@ -1374,7 +1384,13 @@ impl SensorRuntime {
             if dm == 0 || self.base_mhz == 0 {
                 return None;
             }
-            Some((da as f64 / dm as f64 * self.base_mhz as f64) as f32)
+            let eff_mhz = da as f64 / dm as f64 * self.base_mhz as f64;
+            // Discard impossible samples (stale counters across sleep/lock or
+            // a near-zero MPERF delta): no Intel part turbos past ~2.2x base.
+            if !eff_mhz.is_finite() || eff_mhz > self.base_mhz as f64 * 2.2 {
+                return None;
+            }
+            Some(eff_mhz as f32)
         }
     }
 }

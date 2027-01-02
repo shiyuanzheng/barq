@@ -556,14 +556,30 @@ fn project_run(
         }
     }
 
-    // Sample each clipped cubic with smooth adaptive subdivisions (6 steps/seg).
-    const SUBS: usize = 6;
-    for (ci, c) in clipped.iter().enumerate() {
-        let start_step = if ci == 0 { 0 } else { 1 };
-        for step in start_step..=SUBS {
-            let t = step as f64 / SUBS as f64;
-            let (ct, cv) = c.at(t);
-            pts.push((proj_x(ct) as f32, proj_y(cv) as f32));
+    // Sample on a fixed absolute-time grid (100ms) plus segment endpoints.
+    // Per-segment fractional sampling redistributes points inside the
+    // clipped leftmost segment as the window slides, making its shape
+    // wobble frame to frame; a fixed grid keeps every point anchored in
+    // time so the curve only translates.
+    const GRID_MS: f64 = 100.0;
+    for c in &clipped {
+        let (a, b) = (c.0[0].0, c.0[3].0);
+        let mut times = vec![a];
+        let mut gt = (a / GRID_MS).ceil() * GRID_MS;
+        while gt < b {
+            if gt > a {
+                times.push(gt);
+            }
+            gt += GRID_MS;
+        }
+        times.push(b);
+        for ct in times {
+            let t = ((ct - a) / (b - a)).clamp(0.0, 1.0);
+            let (st, sv) = c.at(t);
+            let pt = (proj_x(st) as f32, proj_y(sv) as f32);
+            if pts.last().is_none_or(|&last| (pt.0 - last.0).abs() > 0.01) {
+                pts.push(pt);
+            }
         }
     }
 
@@ -659,7 +675,11 @@ fn paint_series(
             let dash_len = 4.0_f32;
             let gap_len = 3.0_f32;
             let period = dash_len + gap_len;
-            let mut dist = 0.0_f32;
+            // Anchor dash phase to absolute time so dashes travel with the
+            // curve instead of staying fixed in screen space while the
+            // curve slides underneath (which reads as crawling/jitter).
+            let px_per_sec = (w / ((win_end - win_start) / 1000.0).max(1.0)) as f32;
+            let mut dist = ((win_start / 1000.0) as f32 * px_per_sec).rem_euclid(period);
             let mut sb = PathBuilder::stroke(px(stroke_px));
             let mut drawing = false;
             for seg in pts.windows(2) {

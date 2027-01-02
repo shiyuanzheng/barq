@@ -41,10 +41,15 @@ const RATE_TIERS: &[f64] = &[
 
 /// Compute a clean rounded Y-axis ceiling (bytes/sec) from a peak value and floor.
 pub fn adaptive_rate_ymax(series: &[f32], floor_bps: f32) -> f32 {
+    // Age-decayed peak: a spike's influence fades ~2%/sample so the ceiling
+    // steps down gradually instead of cliff-dropping the second the peak
+    // leaves the window (which visibly rescales the whole curve at once).
+    let n = series.len();
     let peak = series
         .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
+        .enumerate()
+        .filter(|(_, v)| v.is_finite() && **v > 0.0)
+        .map(|(i, v)| v * 0.98f32.powi((n - 1 - i) as i32))
         .fold(0.0f32, f32::max);
     let target = (peak * 1.15).max(floor_bps) as f64;
     for &tier in RATE_TIERS {

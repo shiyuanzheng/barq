@@ -345,6 +345,8 @@ fn telemetry_grid(
         big: String,
         unit: String,
         ctx: String,
+        // Dual-series legend (solid label, dashed label) replacing ctx text.
+        legend: Option<(String, String)>,
         ctx_color: Option<Hsla>,
         note: &'static str,
         scale: String,
@@ -384,6 +386,7 @@ fn telemetry_grid(
             big: if c.cpu_big == "…" { "—".into() } else { c.cpu_big.clone() },
             unit: if c.cpu_big == "…" { "".into() } else { "%".into() },
             ctx: cpu_ctx,
+            legend: None,
             ctx_color: cpu_temp_color,
             note: "",
             scale: "100%".into(),
@@ -403,6 +406,7 @@ fn telemetry_grid(
             big: if c.mem_big == "…" { "—".into() } else { c.mem_big.clone() },
             unit: if c.mem_big == "…" { "".into() } else { "GB".into() },
             ctx: c.mem_sub.clone(),
+            legend: None,
             ctx_color: None,
             note: "",
             scale: mem_total_gb,
@@ -422,6 +426,7 @@ fn telemetry_grid(
             big: if c.disk_big == "…" { "—".into() } else { c.disk_big.clone() },
             unit: if c.disk_big == "…" { "".into() } else { c.disk_unit.clone() },
             ctx: c.disk_sub.clone(),
+            legend: None,
             ctx_color: None,
             note: "",
             scale: format!("量程 {}", crate::telemetry::scale::fmt_rate_ceiling(c.disk_ymax)),
@@ -440,13 +445,13 @@ fn telemetry_grid(
             label: "网络",
             big: if c.net_big == "…" { "—".into() } else { c.net_big.clone() },
             unit: if c.net_big == "…" { "".into() } else { c.net_unit.clone() },
-            ctx: match (m.net_rx.last().copied(), m.net_tx.last().copied()) {
-                (Some(rx), Some(tx)) if rx.is_finite() && tx.is_finite() => format!(
-                    "收(实线) {} / 发(虚线) {}",
-                    crate::telemetry::scale::fmt_rate(rx),
-                    crate::telemetry::scale::fmt_rate(tx),
-                ),
-                _ => c.net_sub.clone(),
+            ctx: c.net_sub.clone(),
+            legend: match (m.net_rx.last().copied(), m.net_tx.last().copied()) {
+                (Some(rx), Some(tx)) if rx.is_finite() && tx.is_finite() => Some((
+                    format!("收 {}", crate::telemetry::scale::fmt_rate(rx)),
+                    format!("发 {}", crate::telemetry::scale::fmt_rate(tx)),
+                )),
+                _ => None,
             },
             ctx_color: None,
             note: "",
@@ -467,6 +472,7 @@ fn telemetry_grid(
             big: gpu_big,
             unit: gpu_unit.into(),
             ctx: gpu_ctx,
+            legend: None,
             ctx_color: None,
             note: "",
             scale: "100%".into(),
@@ -486,6 +492,7 @@ fn telemetry_grid(
             big: batt,
             unit: if snap.battery.is_some() { "%".into() } else { "".into() },
             ctx: batt_ctx,
+            legend: None,
             ctx_color: None,
             note: "",
             scale: "100%".into(),
@@ -648,7 +655,57 @@ fn telemetry_grid(
                                 .gap(px(space::SM))
                                 .mt(px(space::XS))
                                 .min_w_0()
-                                .child(
+                                .child(if let Some((solid_label, dashed_label)) = card.legend.clone() {
+                                    // Legend swatches mirroring the dual chart:
+                                    // solid line = receive, dashed = send.
+                                    let legend_text = |label: String| {
+                                        div()
+                                            .font(ui_font())
+                                            .text_size(px(fs::SUB))
+                                            .line_height(px(lh::SUB))
+                                            .text_color(tok::muted())
+                                            .child(label)
+                                    };
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(space::MD))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(space::SM))
+                                                .child(
+                                                    div()
+                                                        .w(px(18.))
+                                                        .h(px(2.))
+                                                        .rounded(px(1.))
+                                                        .bg(card.color),
+                                                )
+                                                .child(legend_text(solid_label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(space::SM))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.))
+                                                        .children((0..3).map(|_| {
+                                                            div()
+                                                                .w(px(4.))
+                                                                .h(px(2.))
+                                                                .rounded(px(1.))
+                                                                .bg(card.color.alpha(0.75))
+                                                        })),
+                                                )
+                                                .child(legend_text(dashed_label)),
+                                        )
+                                        .into_any_element()
+                                } else {
                                     div()
                                         .font(ui_font())
                                         .text_size(px(fs::SUB))
@@ -657,8 +714,9 @@ fn telemetry_grid(
                                             if card.warn { tok::amber() } else { tok::muted() }
                                         }))
                                         .truncate()
-                                        .child(card.ctx),
-                                ),
+                                        .child(card.ctx)
+                                        .into_any_element()
+                                }),
                         ),
                 )
                 // Curve occupying the bottom region of the card (no colored top hairline)

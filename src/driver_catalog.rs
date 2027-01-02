@@ -1669,10 +1669,29 @@ fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
     Ok(hex)
 }
 
-/// Verify Windows Authenticode signature natively via `wintrust.dll::WinVerifyTrust`.
+/// Classify WinVerifyTrust failure HRESULTs, explicitly distinguishing
+/// invalid/revoked signatures from offline/unreachable CRL/OCSP checks.
+fn classify_wintrust_status(code: u32) -> &'static str {
+    match code {
+        0x800B_0100 => "未包含数字签名",
+        0x800B_0101 => "签名证书已过期",
+        0x800B_0109 | 0x800B_010A => "签名证书链或根证书不受信任",
+        0x800B_010C | 0x8009_2010 => "签名证书已被吊销",
+        0x800B_010E | 0x8009_2012 | 0x8009_2013 => {
+            "无法核验吊销状态（可能处于离线状态或 CRL/OCSP 服务器不可达）"
+        }
+        0x800B_0111 => "签名证书被系统明确拒绝信任",
+        0x8009_6010 => "文件摘要与签名不匹配",
+        _ => "签名无效或不受信任",
+    }
+}
+
+/// Verify Windows Authenticode signature natively via `wintrust.dll::WinVerifyTrust`
+/// with full-chain certificate revocation checking (`WTD_REVOKE_WHOLECHAIN`).
+/// Offline / unreachable CRL or OCSP checks fail closed and block installation.
 fn verify_authenticode_signature(path: &std::path::Path) -> Result<(), String> {
     const WTD_UI_NONE: u32 = 2;
-    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_REVOKE_WHOLECHAIN: u32 = 1;
     const WTD_CHOICE_FILE: u32 = 1;
     const WTD_STATEACTION_VERIFY: u32 = 1;
     const WTD_STATEACTION_CLOSE: u32 = 2;
@@ -1695,7 +1714,7 @@ fn verify_authenticode_signature(path: &std::path::Path) -> Result<(), String> {
         p_policy_callback_data: std::ptr::null_mut(),
         p_sip_client_data: std::ptr::null_mut(),
         dw_ui_choice: WTD_UI_NONE,
-        fdw_revocation_checks: WTD_REVOKE_NONE,
+        fdw_revocation_checks: WTD_REVOKE_WHOLECHAIN,
         dw_union_choice: WTD_CHOICE_FILE,
         p_file: &mut file_info,
         dw_state_action: WTD_STATEACTION_VERIFY,
@@ -1727,14 +1746,7 @@ fn verify_authenticode_signature(path: &std::path::Path) -> Result<(), String> {
         return Ok(());
     }
     let code = status as u32;
-    let reason = match code {
-        0x800B_0100 => "未包含数字签名",
-        0x800B_0101 => "签名证书已过期",
-        0x800B_0109 => "签名根证书不受信任",
-        0x800B_010C => "签名证书已被吊销",
-        0x8009_6010 => "文件摘要与签名不匹配",
-        _ => "签名无效或不受信任",
-    };
+    let reason = classify_wintrust_status(code);
     Err(format!("{reason} (0x{code:08X})"))
 }
 
@@ -1799,9 +1811,10 @@ pub fn download_verify_and_launch(entry: &CatalogEntry) -> Result<PathBuf, Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        InstalledDriver, RuleStatus, SysContext, cmp_versions, extract_mtm,
-        matches_bios_level, matches_build_rule, matches_version_rule, normalize_driver_date,
-        parse_descriptor_entry, sanitize_catalog_error, sha256_file_hex,
+        InstalledDriver, RuleStatus, SysContext, classify_wintrust_status, cmp_versions,
+        extract_mtm, matches_bios_level, matches_build_rule, matches_version_rule,
+        normalize_driver_date, parse_descriptor_entry, sanitize_catalog_error, sha256_file_hex,
+        verify_authenticode_signature,
     };
 
     #[test]
@@ -2028,6 +2041,28 @@ mod tests {
             digest,
             "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
         );
+    }
+
+    #[test]
+    fn classify_wintrust_distinguishes_revoked_and_offline_revocation() {
+        assert_eq!(classify_wintrust_status(0x800B_010C), "签名证书已被吊销");
+        assert_eq!(classify_wintrust_status(0x8009_2010), "签名证书已被吊销");
+        for offline_code in [0x800B_010E, 0x8009_2012, 0x8009_2013] {
+            let msg = classify_wintrust_status(offline_code);
+            assert!(msg.contains("离线") && msg.contains("CRL/OCSP"), "unexpected: {msg}");
+            assert!(!msg.contains("已被吊销"), "must not conflate offline with revoked: {msg}");
+        }
+        assert_eq!(classify_wintrust_status(0x800B_0100), "未包含数字签名");
+        assert_eq!(classify_wintrust_status(0x8009_6010), "文件摘要与签名不匹配");
+    }
+
+    #[test]
+    fn verify_authenticode_rejects_unsigned_file() {
+        let tmp = std::env::temp_dir().join(format!("barq_unsigned_test_{}.exe", std::process::id()));
+        std::fs::write(&tmp, b"not a signed PE").expect("write unsigned test file");
+        let err = verify_authenticode_signature(&tmp).expect_err("unsigned file must be rejected");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(err.contains("0x800B0100") && err.contains("未包含数字签名"), "unexpected err: {err}");
     }
 }
 
